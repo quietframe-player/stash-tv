@@ -571,32 +571,54 @@ export default async function verifyMobile(page, options) {
     const softwareState = await page.evaluate(() => ({
       fullscreen: document.querySelector('#player').dataset.fullscreen,
       software: document.querySelector('#player').dataset.softwareFullscreen,
+      rotated: document.querySelector('#player').dataset.softwareRotated,
       root: document.documentElement.dataset.softwareFullscreen,
       pressed: document.querySelector('#fullscreen').getAttribute('aria-pressed'),
       position: getComputedStyle(document.querySelector('#player')).position,
+      transform: getComputedStyle(document.querySelector('#player')).transform,
+      localWidth: document.querySelector('#player').clientWidth,
+      localHeight: document.querySelector('#player').clientHeight,
       nativeCalls: window.nativeFullscreenCalls,
       browserCalls: window.browserFullscreenCalls,
       browserElement: !!(document.fullscreenElement || document.webkitFullscreenElement),
       controlsVisible: getComputedStyle(document.querySelector('footer.chrome')).opacity !== '0',
     }));
-    check(softwareState.fullscreen==='true' && softwareState.software==='true' && softwareState.root==='true' &&
-      softwareState.pressed==='true' && softwareState.position==='fixed' && softwareState.controlsVisible &&
-      softwareState.nativeCalls===0 && softwareState.browserCalls===0 && !softwareState.browserElement,
-      'Mobile fullscreen did not use software fullscreen with controls available: '+JSON.stringify(softwareState));
+    check(softwareState.fullscreen==='true' && softwareState.software==='true' && softwareState.rotated==='true' &&
+      softwareState.root==='true' && softwareState.pressed==='true' && softwareState.position==='fixed' &&
+      softwareState.transform!=='none' && Math.abs(softwareState.localWidth-844)<2 && Math.abs(softwareState.localHeight-390)<2 &&
+      softwareState.controlsVisible && softwareState.nativeCalls===0 && softwareState.browserCalls===0 && !softwareState.browserElement,
+      'Mobile fullscreen did not rotate into landscape software fullscreen with controls available: '+JSON.stringify(softwareState));
     const wasPaused = (await sample()).paused;
     await page.locator('#toggle').tap();
     await page.waitForTimeout(200);
     check((await sample()).paused!==wasPaused, 'Controls were not usable in mobile software fullscreen');
     await page.locator('#toggle').tap();
     await page.waitForTimeout(200);
+    const rotatedBar = await page.locator('#seek').evaluate(el => {
+      const r = el.getBoundingClientRect();
+      return { x: r.x + r.width / 2, y: r.y + 6, height: r.height - 12, max: Number(el.max) };
+    });
+    await touch('down', rotatedBar.x, rotatedBar.y + rotatedBar.height * 0.25, '#seek');
+    await touch('move', rotatedBar.x, rotatedBar.y + rotatedBar.height * 0.65, '#seek');
+    await touch('up', rotatedBar.x, rotatedBar.y + rotatedBar.height * 0.65, '#seek');
+    await ready();
+    check(Math.abs((await sample()).time - rotatedBar.max * 0.65) < 1.5, 'Rotated software fullscreen seek drag did not commit');
+    await page.setViewportSize({ width: 844, height: 390 });
+    check(await page.evaluate(() => document.querySelector('#player').dataset.softwareRotated === 'false'),
+      'Physical landscape rotation did not unrotate software fullscreen');
+    await page.setViewportSize({ width: 390, height: 844 });
+    check(await page.evaluate(() => document.querySelector('#player').dataset.softwareRotated === 'true'),
+      'Returning to portrait did not restore rotated software fullscreen');
     await page.locator('#fullscreen').tap();
     const exited = await page.evaluate(() => ({
       fullscreen: document.querySelector('#player').dataset.fullscreen,
       software: document.querySelector('#player').dataset.softwareFullscreen,
+      rotated: document.querySelector('#player').dataset.softwareRotated,
       root: document.documentElement.dataset.softwareFullscreen,
       pressed: document.querySelector('#fullscreen').getAttribute('aria-pressed'),
     }));
-    check(exited.fullscreen==='false' && exited.software==='false' && exited.root==='false' && exited.pressed==='false',
+    check(exited.fullscreen==='false' && exited.software==='false' && exited.rotated==='false' &&
+      exited.root==='false' && exited.pressed==='false',
       'Mobile software fullscreen did not exit: '+JSON.stringify(exited));
     results.push({name:'mobile uses software fullscreen without native video takeover while keeping controls interactive',passed:true});
     for (const size of [{width:844,height:390},{width:667,height:375}]) {

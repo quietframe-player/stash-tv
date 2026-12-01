@@ -15,6 +15,8 @@ import {
   streamChoices,
   supportsMultiview,
   prefersSoftwareFullscreen,
+  shouldRotateSoftwareFullscreen,
+  mapRotatedDelta,
   timeLabel,
 } from "../plugins/stash-tv/web/player.js";
 
@@ -57,6 +59,15 @@ test("software fullscreen applies only on mobile browsers while desktop and TVs 
     maxTouchPoints: 0,
     coarsePointer: true,
   })).toBe(false);
+});
+
+test("standalone portrait mobile software fullscreen rotates into landscape and maps touch deltas", () => {
+  expect(shouldRotateSoftwareFullscreen({ embedded: false, softwareFullscreen: true, width: 390, height: 844 })).toBe(true);
+  expect(shouldRotateSoftwareFullscreen({ embedded: false, softwareFullscreen: true, width: 844, height: 390 })).toBe(false);
+  expect(shouldRotateSoftwareFullscreen({ embedded: false, softwareFullscreen: false, width: 390, height: 844 })).toBe(false);
+  expect(shouldRotateSoftwareFullscreen({ embedded: true, softwareFullscreen: true, width: 390, height: 844 })).toBe(false);
+  expect(mapRotatedDelta(20, 50, false)).toEqual({ dx: 20, dy: 50 });
+  expect(mapRotatedDelta(20, 50, true)).toEqual({ dx: 50, dy: -20 });
 });
 
 test("markers preserve points, bounded overlaps, tag labels, and fractional boundaries", () => {

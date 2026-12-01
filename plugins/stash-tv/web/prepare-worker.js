@@ -78,7 +78,9 @@ async function prepare(input, signal) {
   const target = Math.max(0, Math.min(input.seconds, duration - 0.05));
   // Limit how long a high-bitrate neighbour spends competing for bandwidth.
   // Keep the preceding keyframe and aim for two to six seconds after the checkpoint.
-  const startupSeconds = Math.max(2, Math.min(STARTUP_SECONDS, STARTUP_BYTES * duration / total));
+  const maxSeconds = Number.isFinite(input.startupSeconds) ? Math.max(2, Math.min(STARTUP_SECONDS, input.startupSeconds)) : STARTUP_SECONDS;
+  const maxBytes = Number.isFinite(input.startupBytes) ? Math.max(2 * 1024 * 1024, Math.min(ITEM_LIMIT, input.startupBytes)) : STARTUP_BYTES;
+  const startupSeconds = Math.max(2, Math.min(maxSeconds, maxBytes * duration / total));
   let first = -1;
   for (let i = 0; i < track.samples.length; i++) {
     const sample = track.samples[i];
@@ -110,7 +112,7 @@ async function prepare(input, signal) {
   }
   if (cursor <= end) await read(cursor, end);
   let bitmap = null, frameTime = null;
-  if (typeof VideoDecoder === "function" && typeof createImageBitmap === "function") {
+  if (input.decodeFrame !== false && typeof VideoDecoder === "function" && typeof createImageBitmap === "function") {
     let decoder, chosen;
     const close = () => { if (decoder && decoder.state !== "closed") decoder.close(); };
     signal.addEventListener("abort", close, { once: true });

@@ -5,7 +5,11 @@ const CHUNK = 2 * 1024 * 1024;
 const TTL = 10 * 60 * 1000;
 const root = new URL("./_media/", self.location.href);
 let writes = Promise.resolve();
+let cachePromise = null;
+let indexMap = null;
+let indexLoad = null;
 
+function openCache() { return cachePromise ||= caches.open(CACHE); }
 async function hash(url) {
   const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(url));
   return [...new Uint8Array(bytes)].map(byte => byte.toString(16).padStart(2, "0")).join("");
@@ -19,7 +23,16 @@ async function entries(cache) {
   const indexes = keys.filter(request => request.url.endsWith("/index"));
   return Promise.all(indexes.map(async request => ({ ...(await (await cache.match(request)).json()), key: request.url })));
 }
+async function loadIndexes(cache) {
+  if (indexMap) return indexMap;
+  if (!indexLoad) indexLoad = entries(cache).then(list => {
+    indexMap = new Map(list.map(entry => [entry.id, entry]));
+    return indexMap;
+  }).finally(() => { indexLoad = null; });
+  return indexLoad;
+}
 async function remove(cache, entry) {
+  indexMap?.delete(entry.id);
   await Promise.all([cache.delete(entry.key), ...entry.ranges.map(range => cache.delete(rangeKey(entry, range)))]);
 }
 async function budget(cache) {
@@ -56,7 +69,8 @@ self.addEventListener("message", event => {
   const port = event.ports[0];
   if (!port || !event.source?.url?.startsWith(new URL("./", self.location.href).href)) return;
   writes = writes.catch(() => {}).then(async () => {
-    const cache = await caches.open(CACHE);
+    const cache = await openCache();
+    await loadIndexes(cache);
     const input = event.data;
     const limit = await budget(cache);
     const wanted = await Promise.all((input.urls || []).slice(0, 16).map(hash));
@@ -88,9 +102,11 @@ self.addEventListener("message", event => {
           entry.ranges.push(part);
           await cache.put(rangeKey(entry, part), new Response(data));
         }
-        await cache.put(key(id), new Response(JSON.stringify({ id, revision, total: value.total, mime: value.mime,
-          modified: value.modified, ranges: entry.ranges, bytes: value.bytes, signature: value.signature, seconds: value.seconds, stored: Date.now() }),
+        const record = { id, revision, total: value.total, mime: value.mime,
+          modified: value.modified, ranges: entry.ranges, bytes: value.bytes, signature: value.signature, seconds: value.seconds, stored: Date.now() };
+        await cache.put(key(id), new Response(JSON.stringify(record),
         { headers: { "Content-Type": "application/json" } }));
+        indexMap?.set(id, { ...record, key: key(id) });
       } catch (error) {
         await remove(cache, { ...entry, key: key(id) });
         throw error;
@@ -108,16 +124,26 @@ self.addEventListener("fetch", event => {
   if (request.method !== "GET" || request.destination !== "video" || !match ||
       url.origin !== self.location.origin || !/\/scene\/\d+\/stream$/.test(url.pathname)) return;
   event.respondWith((async () => {
-    const cache = await caches.open(CACHE);
+    const cache = await openCache();
+    const map = await loadIndexes(cache);
     const id = await hash(request.url);
-    const index = await cache.match(key(id));
-    if (!index) return fetch(request);
-    const entry = await index.json();
-    const start = Number(match[1]), end = match[2] ? Math.min(Number(match[2]), entry.total - 1) : entry.total - 1;
-    const ranges = entry.ranges.filter(range => range.end >= start && range.start <= end).sort((a, b) => a.start - b.start);
+    const entry = map.get(id);
+    if (!entry) return fetch(request);
+    const start = Number(match[1]);
+    const requestedEnd = match[2] ? Math.min(Number(match[2]), entry.total - 1) : entry.total - 1;
+    const ranges = entry.ranges.filter(range => range.end >= start && range.start <= requestedEnd).sort((a, b) => a.start - b.start);
     const ifRange = request.headers.get("If-Range");
-    if (Date.now() - entry.stored > TTL || start > end || !ranges.length ||
+    if (Date.now() - entry.stored > TTL || start > requestedEnd || !ranges.length ||
         (ifRange && ifRange !== entry.modified)) return fetch(request);
+    let end = requestedEnd;
+    if (!match[2]) {
+      // Serve only the contiguous cached run at start so the browser streams uncached bytes
+      // natively instead of pumping multi-gigabyte video through JS ReadableStream.
+      if (ranges[0].start > start) return fetch(request);
+      end = Math.min(requestedEnd, ranges[0].end);
+      for (let i = 1; i < ranges.length && ranges[i].start <= end + 1; i++)
+        end = Math.min(requestedEnd, Math.max(end, ranges[i].end));
+    }
     const controller = new AbortController();
     let cursor = start, reader = null, remaining = 0;
     const stream = new ReadableStream({

@@ -94,3 +94,45 @@ test("native reads stay byte accurate across bounded chunks and in-flight evicti
   expect(await digest(actual)).toBe(await digest(source));
   expect(requests).toEqual(["bytes=2097152-4194303"]);
 });
+
+test("open-ended reads cap to the contiguous cached prefix and hand off uncached tails natively", async () => {
+  const total = 10 * 1024 ** 2;
+  const headerLen = 1024 ** 2;
+  const checkpointStart = 5 * 1024 ** 2;
+  const checkpointLen = 2 * 1024 ** 2;
+  const prepared = {
+    url: urls[0],
+    bytes: headerLen + checkpointLen,
+    total,
+    mime: "video/mp4",
+    modified: "",
+    signature: "partial",
+    seconds: 20,
+    ranges: [
+      { start: 0, end: headerLen - 1, data: new ArrayBuffer(headerLen) },
+      { start: checkpointStart, end: checkpointStart + checkpointLen - 1, data: new ArrayBuffer(checkpointLen) },
+    ],
+  };
+  const passthrough = [];
+  const worker = cacheWorker(undefined, async (request) => {
+    const range = request.headers.get("Range");
+    passthrough.push(range);
+    return new Response(new Uint8Array(16), { status: 206, headers: { "Content-Range": "bytes 7340032-7340047/" + total } });
+  });
+  await worker.request({ type: "store", urls, prepared });
+  const headerResponse = await worker.fetch({ method: "GET", destination: "video", url: urls[0], headers: new Headers({ Range: "bytes=0-" }) });
+  expect(headerResponse.status).toBe(206);
+  expect(headerResponse.headers.get("Content-Range")).toBe("bytes 0-" + (headerLen - 1) + "/" + total);
+  expect(headerResponse.headers.get("X-Stash-TV-Cache")).toBe("hit");
+  expect((await headerResponse.arrayBuffer()).byteLength).toBe(headerLen);
+  expect(passthrough).toEqual([]);
+
+  const checkpointResponse = await worker.fetch({ method: "GET", destination: "video", url: urls[0], headers: new Headers({ Range: "bytes=" + checkpointStart + "-" }) });
+  expect(checkpointResponse.headers.get("Content-Range")).toBe("bytes " + checkpointStart + "-" + (checkpointStart + checkpointLen - 1) + "/" + total);
+  expect((await checkpointResponse.arrayBuffer()).byteLength).toBe(checkpointLen);
+  expect(passthrough).toEqual([]);
+
+  const tailResponse = await worker.fetch({ method: "GET", destination: "video", url: urls[0], headers: new Headers({ Range: "bytes=" + (checkpointStart + checkpointLen) + "-" }) });
+  expect(tailResponse.headers.get("X-Stash-TV-Cache")).toBeNull();
+  expect(passthrough).toEqual(["bytes=7340032-"]);
+});

@@ -74,11 +74,14 @@ Simultaneous playback depends on your device's video decoders and the available 
 and Stash streaming capacity.
 The fullscreen button uses browser fullscreen on desktop and TVs, and software fullscreen
 on phones and tablets so playback controls, gestures, and two- or four-video layouts remain
-available without entering native iOS video fullscreen. In two-video mode on phones, safe-area
-framing protects the edges until software fullscreen expands edge-to-edge, the fit/fill button
-switches between cropped fill and full-frame viewing, and landscape layouts use compact controls
-and side-by-side per-video seek sliders. When embedded in another application on mobile,
-entering software fullscreen or multiview notifies the host to expand the player viewport.
+available without entering native iOS video fullscreen. In standalone portrait mobile view,
+software fullscreen rotates the player into full-bleed landscape (automatically returning
+upright if the device rotates to landscape) with rotated touch controls and side-by-side
+two-video framing. In two-video mode on phones, safe-area framing protects the edges until
+software fullscreen expands edge-to-edge, the fit/fill button switches between cropped fill
+and full-frame viewing, and landscape layouts use compact controls and side-by-side per-video
+seek sliders. When embedded in another application on mobile, entering software fullscreen or
+multiview notifies the host to expand the player viewport.
 
 | Key | Action |
 | --- | --- |

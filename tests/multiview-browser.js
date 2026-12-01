@@ -318,13 +318,16 @@ export default async function verifyMultiview(page, options) {
     const fullDuo=await page.evaluate(() => ({
       fullscreen:document.getElementById('player').dataset.fullscreen,
       software:document.getElementById('player').dataset.softwareFullscreen,
+      rotated:document.getElementById('player').dataset.softwareRotated,
       nativeCalls:window.duoNativeFullscreen,
       views:document.getElementById('views').getBoundingClientRect(),
+      tiles:[...document.querySelectorAll('#views > .view')].map(el=>({w:el.clientWidth,h:el.clientHeight})),
       controls:document.querySelector('footer.chrome').getBoundingClientRect(),
     }));
-    check(fullDuo.fullscreen==='true'&&fullDuo.software==='true'&&fullDuo.nativeCalls===0&&
-      Math.abs(fullDuo.views.y)<1&&Math.abs(fullDuo.views.height-844)<1&&fullDuo.controls.bottom<=844.1,
-      'Duo iPhone software fullscreen failed: '+JSON.stringify(fullDuo));
+    check(fullDuo.fullscreen==='true'&&fullDuo.software==='true'&&fullDuo.rotated==='true'&&fullDuo.nativeCalls===0&&
+      Math.abs(fullDuo.views.y)<1&&Math.abs(fullDuo.views.height-844)<1&&fullDuo.controls.bottom<=844.1&&
+      fullDuo.tiles.length===2&&Math.abs(fullDuo.tiles[0].w-422)<2&&Math.abs(fullDuo.tiles[0].h-390)<2,
+      'Duo iPhone rotated software fullscreen failed: '+JSON.stringify(fullDuo));
     await page.locator('#zoom').tap();
     const contained=await page.evaluate(() => ({
       fit:document.getElementById('player').dataset.duoFit,
@@ -379,6 +382,7 @@ export default async function verifyMultiview(page, options) {
     await frame.locator('#layout-two:not([disabled])').waitFor({state:'attached',timeout:15000});
     await frame.locator('#more').tap(); await frame.locator('#layout-two').tap();
     await host.waitForFunction(()=>window.messages.some(m=>m&&m.type==='stash-tv:viewport'&&m.mobile===true&&m.layout===2&&m.fullscreen===true));
+    check(await frame.locator('#player').getAttribute('data-software-rotated')==='false','Embedded mobile Duo rotated inside iframe');
     await host.evaluate(()=>document.getElementById('frame').contentWindow.postMessage({type:'stash-tv:exit-fullscreen'},'*'));
     await host.waitForFunction(()=>window.messages.at(-1)?.fullscreen===false&&window.messages.at(-1)?.layout===2);
     await host.close();

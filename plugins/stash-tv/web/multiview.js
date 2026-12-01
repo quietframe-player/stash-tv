@@ -99,11 +99,16 @@ export function createMultiview(options) {
     open(queue.history[queue.cursor]);
   }
   function position(slot) {
-    return slot.resume || slot.video.currentTime + slot.offset;
+    if (slot.resume) return slot.resume;
+    if (slot.video.seeking && slot.pendingSeek !== null) return slot.pendingSeek;
+    return slot.video.currentTime + slot.offset;
   }
   function seekSlot(slot, seconds) {
     if (!slot.scene) return;
-    const duration = Number(slot.scene.files[0]?.duration) || 0;
+    const fileDuration = Number(slot.scene.files[0]?.duration) || 0;
+    const mediaDuration = Number.isFinite(slot.video.duration) && slot.video.duration > 0
+      ? slot.video.duration + slot.offset : 0;
+    const duration = fileDuration && mediaDuration ? Math.min(fileDuration, mediaDuration) : (fileDuration || mediaDuration);
     const target = Math.max(0, Math.min(seconds, Math.max(0, duration - 0.1)));
     const relative = target - slot.offset;
     const stream = slot.scene.sources[slot.index];
@@ -111,9 +116,12 @@ export function createMultiview(options) {
       for (let i = 0; i < ranges.length; i++) if (relative >= ranges.start(i) && relative < ranges.end(i)) return true;
       return false;
     });
-    if (stream.offset && !buffered) { save(slot); source(slot, slot.index, target); }
-    else if (slot.video.readyState < 1) slot.resume = target;
-    else if (slot.video.currentTime !== relative) void slot.playback.seek(relative);
+    if (stream.offset && !buffered) { slot.pendingSeek = null; save(slot); source(slot, slot.index, target); }
+    else if (slot.video.readyState < 1) { slot.pendingSeek = null; slot.resume = target; }
+    else if (Math.abs(slot.video.currentTime - relative) > 0.02) {
+      slot.pendingSeek = target;
+      void slot.playback.seek(relative);
+    }
   }
 
   function closeSeek() {
@@ -175,7 +183,7 @@ export function createMultiview(options) {
           time.textContent = text;
           range.setAttribute("aria-valuetext", text);
         }
-        const at = Math.floor(position);
+        const at = Math.floor(position / 3);
         const video = controller.video;
         if ((at !== thumbnailAt || video.currentSrc !== thumbnailSource) &&
             video.readyState >= 2 && !video.seeking && video.videoWidth) {
@@ -186,12 +194,16 @@ export function createMultiview(options) {
       },
       cancel() {
         const id = pointer; pointer = null; pending = null;
+        delete range.dataset.scrubbing;
         if (id !== null && range.hasPointerCapture(id)) range.releasePointerCapture(id);
       },
     };
     function move(event) {
       const bounds = range.getBoundingClientRect();
-      const fraction = Math.max(0, Math.min(1, (event.clientX - bounds.left - 6) / Math.max(1, bounds.width - 12)));
+      const rotated = !!options.rotated?.();
+      const axis = rotated ? event.clientY - bounds.top : event.clientX - bounds.left;
+      const span = rotated ? bounds.height : bounds.width;
+      const fraction = Math.max(0, Math.min(1, (axis - 6) / Math.max(1, span - 12)));
       range.value = String(Math.round(fraction * Number(range.max) * 10) / 10);
       row.render();
     }
@@ -203,6 +215,7 @@ export function createMultiview(options) {
     range.addEventListener("pointerdown", event => {
       if (!event.isPrimary || range.disabled || event.pointerType === "mouse" && event.button !== 0) return;
       event.preventDefault(); row.cancel(); pointer = event.pointerId;
+      range.dataset.scrubbing = "true";
       range.setPointerCapture(pointer); move(event); options.showControls();
     });
     range.addEventListener("pointermove", event => { if (event.pointerId === pointer) move(event); });
@@ -210,6 +223,7 @@ export function createMultiview(options) {
       if (event.pointerId !== pointer) return;
       event.preventDefault(); move(event);
       const id = pointer; pointer = null;
+      delete range.dataset.scrubbing;
       commit();
       if (range.hasPointerCapture(id)) range.releasePointerCapture(id);
     });
@@ -261,6 +275,7 @@ export function createMultiview(options) {
 
   function fail(slot, label, playOnly = false) {
     clearTimeout(slot.timer);
+    slot.pendingSeek = null;
     slot.phase = "error";
     slot.node.dataset.phase = "error";
     slot.retry.setAttribute("aria-label", label);
@@ -295,6 +310,7 @@ export function createMultiview(options) {
       slot.node.dataset.decoded = "true";
       slot.fill?.refresh();
       slot.cover.hidden = true;
+      slot.cover.width = slot.cover.height = 0;
     }
     if ((!slot.wantsPlay && video.paused) || !video.requestVideoFrameCallback) reveal();
     else if (!slot.frame) slot.frame = video.requestVideoFrameCallback(reveal);
@@ -305,6 +321,7 @@ export function createMultiview(options) {
     cancelFrame(slot);
     clearTimeout(slot.timer);
     slot.index = index;
+    slot.pendingSeek = null;
     const stream = slot.scene.sources[index];
     const duration = Number(slot.scene.files[0]?.duration) || 0;
     seconds = Math.max(0, Math.min(seconds, Math.max(0, duration - 0.1)));
@@ -329,7 +346,7 @@ export function createMultiview(options) {
   async function load(slot, id) {
     save(slot);
     if (slot.video.readyState >= 2 && slot.video.videoWidth && !slot.video.seeking) {
-      slot.cover.width = Math.min(1280, slot.video.videoWidth);
+      slot.cover.width = Math.min(640, slot.video.videoWidth);
       slot.cover.height = Math.round(slot.cover.width * slot.video.videoHeight / slot.video.videoWidth);
       slot.cover.getContext("2d").drawImage(slot.video, 0, 0, slot.cover.width, slot.cover.height);
       slot.cover.hidden = false;
@@ -339,6 +356,7 @@ export function createMultiview(options) {
     clearTimeout(slot.timer);
     slot.id = id;
     slot.scene = null;
+    slot.pendingSeek = null;
     slot.counted = false;
     slot.playedAt = 0;
     slot.url = "";
@@ -355,9 +373,12 @@ export function createMultiview(options) {
       if (generation !== slot.generation) return;
       if (!scene.sources.length) throw new Error("No playable stream");
       slot.scene = scene;
-      const frame = await options.getStill(id);
-      if (generation !== slot.generation) return;
-      if (frame) { options.drawStill(slot.cover, frame); slot.cover.hidden = false; }
+      options.getStill(id).then(frame => {
+        if (frame && generation === slot.generation && slot.node.dataset.decoded !== "true") {
+          options.drawStill(slot.cover, frame, undefined, 640);
+          slot.cover.hidden = false;
+        }
+      });
       source(slot, 0, options.checkpoint(scene));
     } catch {
       if (generation === slot.generation) fail(slot, "Retry video");
@@ -383,6 +404,7 @@ export function createMultiview(options) {
     video.preload = "metadata";
     video.crossOrigin = "anonymous";
     const cover = document.createElement("canvas");
+    cover.width = cover.height = 0;
     cover.hidden = true;
     cover.setAttribute("aria-hidden", "true");
     const retry = document.createElement("button");
@@ -395,7 +417,7 @@ export function createMultiview(options) {
     node.append(video, cover, loader, retry);
     options.root.appendChild(node);
     const slot = { node, video, playback, cover, retry, id: "", scene: null, index: 0, generation: 0,
-      wantsPlay: defaultPlaying, fill: mountFrameFill(node,video),
+      wantsPlay: defaultPlaying, fill: mountFrameFill(node,video), pendingSeek: null,
       offset: 0, resume: 0, url: "", phase: "loading", waitingAt: 0, counted: false, playedAt: 0, timer: 0, frame: 0 };
     retry.onclick = () => groupPlaying(true);
     video.addEventListener("loadedmetadata", () => {
@@ -407,6 +429,7 @@ export function createMultiview(options) {
     for (const event of ["canplay", "seeked"]) video.addEventListener(event, () => {
       if (!slot.scene || video.currentSrc !== slot.url || slot.resume || video.seeking || video.readyState < 2) return;
       clearTimeout(slot.timer);
+      slot.pendingSeek = null;
       slot.phase = "ready";
       slot.node.dataset.phase = "ready";
       slot.retry.hidden = true;
@@ -466,6 +489,8 @@ export function createMultiview(options) {
     cancelFrame(slot);
     clearTimeout(slot.timer);
     slot.scene = null;
+    slot.pendingSeek = null;
+    slot.cover.width = slot.cover.height = 0;
     slot.playback.pause();
     slot.video.removeAttribute("src");
     slot.video.load();

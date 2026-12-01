@@ -36,21 +36,47 @@ export function mountFrameFill(node, video) {
   canvas.width = 160; canvas.height = 90;
   const context = canvas.getContext("2d", {willReadFrequently:true});
   let source = "", samples = 0, attempts = 0, sampledAt = -Infinity, insets = null, width = 0, height = 0;
+  let scheduled = 0, watchingTime = false, disposed = false;
+  function clearScale() {
+    node.style.removeProperty("--frame-scale");
+    delete node.dataset.frameScaled;
+  }
+  function stopTime() {
+    if (!watchingTime) return;
+    watchingTime = false;
+    video.removeEventListener("timeupdate", schedule);
+  }
+  function startTime() {
+    if (watchingTime || disposed) return;
+    watchingTime = true;
+    video.addEventListener("timeupdate", schedule);
+  }
   function geometry() {
-    if (!insets || !width || !height) return;
-    const tile = node.getBoundingClientRect();
-    if (tile.width && tile.height)
-      node.style.setProperty("--frame-scale", String(frameScale(insets, width, height, tile.width, tile.height)));
+    if (!insets || !width || !height || node.closest('[data-duo-fit="contain"]')) {
+      if (!insets) clearScale();
+      return;
+    }
+    const tileWidth = node.clientWidth, tileHeight = node.clientHeight;
+    if (!tileWidth || !tileHeight) return;
+    const scale = frameScale(insets, width, height, tileWidth, tileHeight);
+    if (scale > 1.005) {
+      node.style.setProperty("--frame-scale", String(scale));
+      node.dataset.frameScaled = "true";
+    } else clearScale();
   }
   function capture() {
-    if (video.readyState < 2 || video.seeking || !video.videoWidth || !video.currentSrc) return;
+    if (disposed || video.readyState < 2 || video.seeking || !video.videoWidth || !video.currentSrc) return;
+    if (node.closest('[data-duo-fit="contain"]')) return;
     if (source !== video.currentSrc) {
       source = video.currentSrc;
       samples = attempts = 0;
       sampledAt = -Infinity;
       insets = null;
+      clearScale();
+      startTime();
     }
-    if (samples >= 3 || attempts >= 12 || Math.abs(video.currentTime - sampledAt) < 0.15) return;
+    if (samples >= 3 || attempts >= 12) { stopTime(); return; }
+    if (Math.abs(video.currentTime - sampledAt) < 0.15) return;
     sampledAt = video.currentTime;
     attempts++;
     let result;
@@ -59,32 +85,47 @@ export function mountFrameFill(node, video) {
       result = frameInsets(context.getImageData(0, 0, canvas.width, canvas.height).data, canvas.width, canvas.height);
     } catch {
       attempts = 12;
-      node.style.removeProperty("--frame-scale");
+      stopTime();
+      clearScale();
       return;
     }
-    if (!result) return;
+    if (!result) { if (attempts >= 12) stopTime(); return; }
     insets = insets ? {x:Math.min(insets.x,result.x),y:Math.min(insets.y,result.y)} : result;
     width = video.videoWidth; height = video.videoHeight;
-    samples++;
+    // Insets only shrink via min(); an unletterboxed frame means no crop will ever be needed.
+    samples = insets.x === 0 && insets.y === 0 ? 3 : samples + 1;
+    if (samples >= 3 || attempts >= 12) stopTime();
     geometry();
   }
-  const events = ["loadeddata", "seeked", "playing", "timeupdate"];
-  events.forEach(event => video.addEventListener(event, capture));
+  function schedule() {
+    if (scheduled || disposed) return;
+    scheduled = requestAnimationFrame(() => {
+      scheduled = 0;
+      capture();
+    });
+  }
+  const events = ["loadeddata", "seeked", "playing"];
+  events.forEach(event => video.addEventListener(event, schedule));
+  startTime();
   const resize = typeof ResizeObserver === "function" ? new ResizeObserver(geometry) : null;
   resize?.observe(node);
   window.addEventListener("resize", geometry);
   document.addEventListener("fullscreenchange", geometry);
   document.addEventListener("webkitfullscreenchange", geometry);
-  capture();
+  schedule();
   return {
-    refresh() { capture(); geometry(); },
+    refresh() { schedule(); geometry(); },
     dispose() {
-      events.forEach(event => video.removeEventListener(event, capture));
+      disposed = true;
+      cancelAnimationFrame(scheduled);
+      scheduled = 0;
+      stopTime();
+      events.forEach(event => video.removeEventListener(event, schedule));
       resize?.disconnect();
       window.removeEventListener("resize", geometry);
       document.removeEventListener("fullscreenchange", geometry);
       document.removeEventListener("webkitfullscreenchange", geometry);
-      node.style.removeProperty("--frame-scale");
+      clearScale();
     },
   };
 }
