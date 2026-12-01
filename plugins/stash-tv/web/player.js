@@ -1088,7 +1088,9 @@ async function boot() {
     if (!state.scene || !state.sourceURL || state.resume || scrub.pointerId !== null || !video.paused)
       return;
     const generation = state.generation;
-    playback.play().catch(function (error) {
+    playback.play().then(function () {
+      if (generation !== state.generation || !state.wantsPlay || scrub.pointerId !== null) playback.pause();
+    }, function (error) {
       if (generation !== state.generation || error.name === "AbortError") return;
       if (error.name === "NotAllowedError") {
         state.wantsPlay = false;
@@ -2043,7 +2045,7 @@ async function boot() {
 
   // Handle touch controls directly; a preceding drag can suppress compatibility clicks.
   let controlTouch = null;
-  let controlClickUntil = 0;
+  let controlClick = null;
   const controls = player.querySelector("footer.chrome");
   controls.addEventListener("pointerdown", function (event) {
     const button = event.target.closest("button");
@@ -2064,7 +2066,12 @@ async function boot() {
     if (!onButton && drift > 24) return;
     if (drift > 28) return;
     event.preventDefault();
-    controlClickUntil = performance.now() + 700;
+    controlClick = {
+      button: contact.button,
+      x: event.clientX,
+      y: event.clientY,
+      until: performance.now() + 700,
+    };
     contact.button.click();
   });
   controls.addEventListener("pointercancel", function () {
@@ -2072,7 +2079,9 @@ async function boot() {
     controlTouch = null;
   });
   player.addEventListener("click", function (event) {
-    if (event.detail !== 0 && performance.now() < controlClickUntil) {
+    if (event.detail !== 0 && controlClick && performance.now() < controlClick.until &&
+        (event.target.closest("button") === controlClick.button ||
+         Math.hypot(event.clientX - controlClick.x, event.clientY - controlClick.y) < 24)) {
       event.preventDefault();
       event.stopImmediatePropagation();
     }

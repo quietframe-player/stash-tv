@@ -267,7 +267,9 @@ export function createMultiview(options) {
   function play(slot) {
     if (!slot.wantsPlay || suspended || !slot.scene || slot.resume || slot.phase === "error" || !slot.video.paused) return;
     const generation = slot.generation;
-    slot.playback.play().catch(error => {
+    slot.playback.play().then(() => {
+      if (generation !== slot.generation || !slot.wantsPlay || suspended) slot.playback.pause();
+    }, error => {
       if (generation !== slot.generation || error.name === "AbortError") return;
       fail(slot, error.name === "NotAllowedError" ? "Tap to play this video" : "Retry video", error.name === "NotAllowedError");
     });

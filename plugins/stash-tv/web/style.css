@@ -429,7 +429,7 @@ button {
   width: 44px;
   height: 44px;
   padding: 10px;
-  transition: background-color 120ms ease, transform 120ms var(--ease-out);
+  transition: background-color 120ms ease;
 }
 .icon {
   flex: none;
@@ -488,7 +488,6 @@ button:focus-visible {
 button:active,
 button.pressed {
   background: #ffffff28;
-  transform: scale(0.92);
   transition-duration: 0ms;
 }
 button::-moz-focus-inner {
@@ -906,5 +905,4 @@ nav { gap: 8px; }
 @media (prefers-reduced-motion: reduce) {
   #seek-ripple { transform: none !important; transition: opacity 100ms var(--ease-out); }
   #seek-feedback.nudge .seek-arrows { animation: none !important; }
-  button:active, button.pressed { transform: none; }
 }
