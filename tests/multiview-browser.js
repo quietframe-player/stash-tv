@@ -340,6 +340,7 @@ export default async function verifyMultiview(page, options) {
     check(await page.evaluate(()=>[...document.querySelectorAll('#views video')].every(v=>getComputedStyle(v).objectFit==='cover')),
       'Duo fit toggle did not restore tile fill');
     await page.setViewportSize({width:844,height:390});
+    await page.waitForFunction(()=>document.getElementById('player').dataset.softwareRotated==='false');
     await page.evaluate(() => {
       document.documentElement.style.setProperty('--safe-top','0px');
       document.documentElement.style.setProperty('--safe-left','59px');
@@ -365,6 +366,7 @@ export default async function verifyMultiview(page, options) {
     await page.screenshot({path:options.reportDir+'/'+options.browser+'-iphone-duo-landscape.png'});
     await page.locator('#grid-seek-close').tap();
     await page.setViewportSize({width:390,height:844});
+    await page.waitForFunction(()=>document.getElementById('player').dataset.softwareRotated==='true');
     await page.evaluate(() => {
       for (const prop of ['--safe-top','--safe-right','--safe-bottom','--safe-left'])
         document.documentElement.style.removeProperty(prop);
