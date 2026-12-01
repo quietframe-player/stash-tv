@@ -373,7 +373,7 @@ export default async function verifyMultiview(page, options) {
     await page.locator('#mute').tap(); check(await page.locator('#volume-panel').isHidden(),'Single mobile view revived volume popup');
     pass('portrait pairs have no seam and returning to single keeps mobile mute behavior');
     const host=await mobile.newPage();
-    await host.setContent(`<!doctype html><html><body style="margin:0;background:#111"><iframe id="frame" src="${url}" style="width:358px;height:201px;border:0"></iframe><script>window.messages=[];window.addEventListener('message',e=>window.messages.push(e.data));</script></body></html>`);
+    await host.setContent(`<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"></head><body style="margin:0;background:#111"><iframe id="frame" src="${url}" style="width:358px;height:201px;border:0"></iframe><script>window.messages=[];window.addEventListener('message',e=>window.messages.push(e.data));</script></body></html>`);
     const frame=host.frameLocator('#frame');
     await host.waitForFunction(()=>window.messages.some(m=>m&&m.type==='stash-tv:viewport'&&m.mobile===true&&m.layout===1&&m.fullscreen===false));
     await frame.locator('#layout-two:not([disabled])').waitFor({state:'attached',timeout:15000});
