@@ -105,13 +105,13 @@ export function createMultiview(options) {
   }
   function seekSlot(slot, seconds) {
     if (!slot.scene) return;
+    const stream = slot.scene.sources[slot.index];
     const fileDuration = Number(slot.scene.files[0]?.duration) || 0;
-    const mediaDuration = Number.isFinite(slot.video.duration) && slot.video.duration > 0
-      ? slot.video.duration + slot.offset : 0;
+    const mediaDuration = !stream.offset && Number.isFinite(slot.video.duration) && slot.video.duration > 0
+      ? slot.video.duration : 0;
     const duration = fileDuration && mediaDuration ? Math.min(fileDuration, mediaDuration) : (fileDuration || mediaDuration);
     const target = Math.max(0, Math.min(seconds, Math.max(0, duration - 0.1)));
     const relative = target - slot.offset;
-    const stream = slot.scene.sources[slot.index];
     const buffered = [slot.video.buffered, slot.video.seekable].every(ranges => {
       for (let i = 0; i < ranges.length; i++) if (relative >= ranges.start(i) && relative < ranges.end(i)) return true;
       return false;

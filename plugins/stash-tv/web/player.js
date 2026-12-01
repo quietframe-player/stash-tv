@@ -1441,14 +1441,14 @@ async function boot() {
     state.seekTarget = null;
     state.seekDelta = 0;
     if (byId("seek").disabled || !state.scene || !state.sources.length) return;
+    const source = state.sources[state.sourceIndex];
     const fileDuration = Number((state.scene.files[0] || {}).duration) || 0;
-    const mediaDuration = Number.isFinite(video.duration) && video.duration > 0
-      ? video.duration + state.offset : 0;
+    const mediaDuration = !source.offset && Number.isFinite(video.duration) && video.duration > 0
+      ? video.duration : 0;
     const duration = fileDuration && mediaDuration
       ? Math.min(fileDuration, mediaDuration) : (fileDuration || mediaDuration);
     const target = Math.max(0, Math.min(seconds, duration));
     if (broadcast && state.layout > 1) multiview?.seekFraction(fileDuration ? target / fileDuration : 0);
-    const source = state.sources[state.sourceIndex];
     const relative = target - state.offset;
     const buffered = [video.buffered, video.seekable].every(function (ranges) {
       for (let i = 0; i < ranges.length; i++)
