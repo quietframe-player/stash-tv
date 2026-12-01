@@ -515,6 +515,10 @@ export function createMultiview(options) {
       options.changed();
       options.neighboursChanged();
     },
+    refreshLayout() {
+      primaryFill?.refresh();
+      slots.forEach(slot => slot.fill.refresh());
+    },
     setPlaying,
     seekBy(delta) { slots.forEach(slot => seekSlot(slot, position(slot) + delta)); },
     seekFraction(fraction) { slots.forEach(slot => seekSlot(slot, fraction * (Number(slot.scene?.files[0]?.duration) || 0))); },

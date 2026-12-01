@@ -78,6 +78,18 @@ export function supportsMultiview(userAgent) {
   return !/web[O0]S|NetCast/i.test(userAgent);
 }
 
+export function prefersSoftwareFullscreen({
+  userAgent = "",
+  platform = "",
+  maxTouchPoints = 0,
+  coarsePointer = false,
+} = {}) {
+  if (/web[O0]S|NetCast/i.test(userAgent)) return false;
+  if (/iPhone|iPad|iPod|Android|Mobile/i.test(userAgent)) return true;
+  if (platform === "MacIntel" && maxTouchPoints > 1) return true;
+  return !!coarsePointer;
+}
+
 export function sceneMarkers(markers, duration) {
   if (!Number.isFinite(duration) || duration <= 0) return [];
   return (markers || []).filter(function (marker) {
@@ -295,9 +307,18 @@ async function boot() {
     seekDelta: 0,
     seekTimer: 0,
     layout: 1,
+    softwareFullscreen: false,
   };
   let activity = Promise.resolve();
   const allowMultiview = supportsMultiview(navigator.userAgent);
+  const isMobilePlayer = function () {
+    return prefersSoftwareFullscreen({
+      userAgent: navigator.userAgent,
+      platform: navigator.platform,
+      maxTouchPoints: navigator.maxTouchPoints,
+      coarsePointer: matchMedia("(pointer: coarse)").matches,
+    });
+  };
   const reducedMotion = function () { return matchMedia("(prefers-reduced-motion: reduce)").matches; };
   const swipe = { phase: "idle", direction: 0, origin: 0, offset: 0, backdropOffset: 0, height: 0, target: null, generation: 0, timer: 0, frame: 0 };
   let pan = 0.5;
@@ -433,37 +454,94 @@ async function boot() {
   }
 
   function fullscreen() {
-    return document.fullscreenElement || document.webkitFullscreenElement || video.webkitDisplayingFullscreen;
+    return !!(state.softwareFullscreen || document.fullscreenElement || document.webkitFullscreenElement);
+  }
+
+  function notifyHostViewport() {
+    if (!embedded) return;
+    try {
+      window.parent.postMessage({
+        type: "stash-tv:viewport",
+        fullscreen: state.softwareFullscreen,
+        layout: state.layout,
+        mobile: isMobilePlayer(),
+      }, "*");
+    } catch {}
+  }
+
+  function syncFullscreenButton() {
+    byId("fullscreen").disabled = state.layout > 1 && !isMobilePlayer() &&
+      (!player.requestFullscreen && !player.webkitRequestFullscreen ||
+       document.fullscreenEnabled === false && document.webkitFullscreenEnabled !== true);
+  }
+
+  function syncZoom() {
+    const duo = state.layout === 2;
+    const fill = duo ? player.dataset.duoFit !== "contain" : player.dataset.fit === "cover";
+    const label = duo
+      ? (fill ? "Fit videos" : "Fill tiles")
+      : (fill ? "Fit video" : "Fill screen");
+    const button = byId("zoom");
+    button.setAttribute("aria-pressed", String(fill));
+    button.setAttribute("aria-label", label);
+    button.title = label;
   }
 
   function updateFullscreen() {
-    player.dataset.fullscreen = fullscreen() ? "true" : "false";
-    const label = fullscreen() ? "Exit fullscreen" : "Fullscreen";
-    byId("fullscreen").setAttribute("aria-label", label);
-    byId("fullscreen").title = label;
+    const active = fullscreen();
+    player.dataset.fullscreen = active ? "true" : "false";
+    player.dataset.softwareFullscreen = state.softwareFullscreen ? "true" : "false";
+    document.documentElement.dataset.softwareFullscreen = state.softwareFullscreen ? "true" : "false";
+    const label = active ? "Exit fullscreen" : "Fullscreen";
+    const button = byId("fullscreen");
+    button.setAttribute("aria-label", label);
+    button.setAttribute("aria-pressed", String(active));
+    button.title = label;
     mark("fullscreen");
+    positionMarkers();
     renderPreview();
+    multiview?.refreshLayout?.();
+    notifyHostViewport();
+  }
+
+  function setSoftwareFullscreen(active) {
+    const next = !!active;
+    if (state.softwareFullscreen === next) return;
+    state.softwareFullscreen = next;
+    byId("notice").textContent = "";
+    updateFullscreen();
+    showControls();
   }
 
   function enterFullscreen() {
     if (fullscreen()) return;
-    const request = player.requestFullscreen || player.webkitRequestFullscreen;
-    function nativeFullscreen() {
-      try {
-        if (state.layout > 1) throw new Error("Multiview requires fullscreen for the whole player");
-        if (!video.webkitEnterFullscreen) throw new Error("Fullscreen unavailable");
-        video.webkitEnterFullscreen();
-      } catch {
-        byId("notice").textContent = "Fullscreen is unavailable in this browser.";
-      }
-    }
     byId("notice").textContent = "";
+    if (isMobilePlayer()) {
+      setSoftwareFullscreen(true);
+      return;
+    }
+    const request = player.requestFullscreen || player.webkitRequestFullscreen;
+    function unavailable() {
+      byId("notice").textContent = "Fullscreen is unavailable in this browser.";
+    }
     if (!request || (document.fullscreenEnabled === false && document.webkitFullscreenEnabled !== true))
-      return nativeFullscreen();
+      return unavailable();
     try {
       const result = request.call(player);
-      if (result && result.catch) result.catch(nativeFullscreen);
-    } catch { nativeFullscreen(); }
+      if (result && result.catch) result.catch(unavailable);
+    } catch { unavailable(); }
+  }
+
+  function exitFullscreen() {
+    if (state.softwareFullscreen) {
+      setSoftwareFullscreen(false);
+      return;
+    }
+    const exit = document.exitFullscreen || document.webkitExitFullscreen;
+    if (exit && (document.fullscreenElement || document.webkitFullscreenElement)) {
+      const result = exit.call(document);
+      if (result && result.catch) result.catch(function () {});
+    }
   }
 
   function currentTime() {
@@ -1202,9 +1280,8 @@ async function boot() {
     syncQueueControls();
     renderMarkers();
     player.dataset.layout = String(count);
-    byId("fullscreen").disabled = count > 1 &&
-      (!player.requestFullscreen && !player.webkitRequestFullscreen ||
-       document.fullscreenEnabled === false && document.webkitFullscreenEnabled !== true);
+    syncFullscreenButton();
+    syncZoom();
     for (const [size, id] of [[2, "layout-two"], [4, "layout-four"]]) {
       byId(id).setAttribute("aria-pressed", String(count === size));
       byId(id).title = count === size ? "Single video" : size + " videos";
@@ -1213,6 +1290,9 @@ async function boot() {
     else params.set("layout", String(count));
     history.replaceState(null, "", location.pathname + "?" + params.toString());
     pauseNeighbours();
+    if (count > 1 && embedded && isMobilePlayer() && !state.softwareFullscreen)
+      setSoftwareFullscreen(true);
+    else notifyHostViewport();
     showControls();
     if (count > 1 && !multiviewSetup) {
       const url = new URL("./multiview.js", import.meta.url);
@@ -2051,13 +2131,16 @@ async function boot() {
     showControls();
   };
   byId("zoom").onclick = function () {
-    const fill = player.dataset.fit !== "cover";
-    player.dataset.fit = fill ? "cover" : "contain";
-    positionVideo(0.5);
-    const label = fill ? "Fit video" : "Fill screen";
-    byId("zoom").setAttribute("aria-pressed", String(fill));
-    byId("zoom").setAttribute("aria-label", label);
-    byId("zoom").title = label;
+    if (state.layout === 2) {
+      player.dataset.duoFit = player.dataset.duoFit === "contain" ? "cover" : "contain";
+      syncZoom();
+      multiview?.refreshLayout?.();
+    } else {
+      const fill = player.dataset.fit !== "cover";
+      player.dataset.fit = fill ? "cover" : "contain";
+      positionVideo(0.5);
+      syncZoom();
+    }
     showControls();
   };
   document.addEventListener("pointerdown", function (event) {
@@ -2070,6 +2153,20 @@ async function boot() {
       byId("mute").focus();
     }
   });
+  document.addEventListener("keydown", function (event) {
+    if (event.key === "Escape" && state.softwareFullscreen) {
+      event.preventDefault();
+      exitFullscreen();
+      byId("fullscreen").focus();
+    }
+  });
+  if (embedded) {
+    window.addEventListener("message", function (event) {
+      if (event.source !== window.parent) return;
+      if (event.data && event.data.type === "stash-tv:exit-fullscreen" && state.softwareFullscreen)
+        exitFullscreen();
+    });
+  }
   function toggleMute() {
     if (video.muted || video.volume === 0) {
       if (video.volume === 0) playback.setVolume(1);
@@ -2085,18 +2182,26 @@ async function boot() {
   };
   video.addEventListener("volumechange", updateVolume);
   video.addEventListener("ratechange", () => multiview?.setRate(video.playbackRate));
-  matchMedia("(pointer: coarse)").addEventListener?.("change", updateVolume);
+  matchMedia("(pointer: coarse)").addEventListener?.("change", function () {
+    updateVolume();
+    syncFullscreenButton();
+    syncZoom();
+    notifyHostViewport();
+  });
+  player.dataset.fullscreen = "false";
+  player.dataset.softwareFullscreen = "false";
+  byId("fullscreen").setAttribute("aria-pressed", "false");
+  syncFullscreenButton();
+  syncZoom();
   updateVolume();
+  notifyHostViewport();
   byId("source").onchange = function () {
     saveProgress();
     setSource(Number(this.value), currentTime());
   };
   byId("fullscreen").onclick = function () {
-    if (fullscreen()) {
-      const exit = document.exitFullscreen || document.webkitExitFullscreen;
-      if (video.webkitDisplayingFullscreen && video.webkitExitFullscreen) video.webkitExitFullscreen();
-      else if (exit) exit.call(document);
-    } else enterFullscreen();
+    if (fullscreen()) exitFullscreen();
+    else enterFullscreen();
   };
   function recoverTruncatedStream() {
     if (!state.scene || video.currentSrc !== state.sourceURL || state.phase === "error") return false;
@@ -2229,16 +2334,17 @@ async function boot() {
     if (performance.now() >= touchClickUntil &&
         (event.target === video || event.target === byId("surface"))) enterFullscreen();
   });
-  video.addEventListener("webkitbeginfullscreen", updateFullscreen);
-  video.addEventListener("webkitendfullscreen", updateFullscreen);
   document.addEventListener("fullscreenchange", updateFullscreen);
   document.addEventListener("webkitfullscreenchange", updateFullscreen);
-  window.addEventListener("resize", function () {
+  function onViewportResize() {
     if (swipe.phase === "dragging")
       swipe.height = (state.layout > 1 ? player : byId("primary-view")).clientHeight;
+    positionMarkers();
     renderPreview();
-  });
-  window.addEventListener("resize", positionMarkers);
+    multiview?.refreshLayout?.();
+  }
+  window.addEventListener("resize", onViewportResize);
+  window.visualViewport?.addEventListener("resize", onViewportResize);
   document.addEventListener("keydown", function (event) {
     if (
       event.ctrlKey ||

@@ -72,9 +72,13 @@ background media request at a time. Preparation yields whenever a playing video
 loads or seeks.
 Simultaneous playback depends on your device's video decoders and the available network
 and Stash streaming capacity.
-The fullscreen button expands the whole player on supported browsers. iPhone uses native
-video fullscreen in single view; whole-grid fullscreen is unavailable where the browser
-only supports native fullscreen for one video.
+The fullscreen button uses browser fullscreen on desktop and TVs, and software fullscreen
+on phones and tablets so playback controls, gestures, and two- or four-video layouts remain
+available without entering native iOS video fullscreen. In two-video mode on phones, safe-area
+framing protects the edges until software fullscreen expands edge-to-edge, the fit/fill button
+switches between cropped fill and full-frame viewing, and landscape layouts use compact controls
+and side-by-side per-video seek sliders. When embedded in another application on mobile,
+entering software fullscreen or multiview notifies the host to expand the player viewport.
 
 | Key | Action |
 | --- | --- |

@@ -55,7 +55,7 @@ export default async function verifyMultiview(page, options) {
     const now=await snapshot(); check(now.every((id,i)=>id!==old[i]),'Navigation left an old feed: '+JSON.stringify({old,now}));
     check(new Set(now).size===count,'Navigation repeated a feed'); return now;
   };
-  const layout = async count => {
+  const layout = async (count, expectedButtons = 5) => {
     const value=await page.evaluate(()=>{
       const rect=n=>{const r=n.getBoundingClientRect();return{x:r.x,y:r.y,right:r.right,bottom:r.bottom,width:r.width,height:r.height};};
       const views=document.getElementById('views');
@@ -67,8 +67,9 @@ export default async function verifyMultiview(page, options) {
     const area=value.tiles.reduce((n,t)=>n+t.width*t.height,0);
     check(value.tiles.length===count&&Math.abs(area-value.root.width*value.root.height)<1&&value.gap==='0px','Grid gaps: '+JSON.stringify(value));
     check(value.tiles.every(t=>t.border==='0px'&&t.fit==='cover'),'Grid borders or letterboxing');
-    check(value.tileControls===0&&value.buttons.length===5,'Per-video controls or redundant buttons: '+JSON.stringify(value.buttons));
+    check(value.tileControls===0&&value.buttons.length===expectedButtons,'Per-video controls or redundant buttons: '+JSON.stringify(value.buttons));
     check(value.buttons.every(b=>b.x>=0&&b.right<=value.root.width+0.1&&b.icons.length===1&&b.icons.every(i=>i.width===24&&i.height===24)),'Buttons overflow or icons resize: '+JSON.stringify(value.buttons));
+    check(value.buttons.every((b,i,all)=>all.every((c,j)=>i===j||b.right<=c.x+0.1||c.right<=b.x+0.1||b.bottom<=c.y+0.1||c.bottom<=b.y+0.1)),'Overlapping buttons: '+JSON.stringify(value.buttons));
     return value;
   };
   const filled = async count => {
@@ -298,10 +299,90 @@ export default async function verifyMultiview(page, options) {
     pass('vertical touch swipe follows the finger and replaces all feeds');
     check(await page.locator('#delete').isHidden(),'Multiview exposes single-video deletion');
     await page.locator('#more').tap(); await page.locator('#layout-two').tap(); await playing(2);
-    const portrait=await layout(2); check(portrait.tiles[0].bottom===portrait.tiles[1].y,'Portrait pair has a seam');
+    for (const width of [320,390,430]) {
+      await page.setViewportSize({width,height:844});
+      const pair=await layout(2,6);
+      check(pair.tiles[0].bottom===pair.tiles[1].y,'Portrait pair has a seam at '+width);
+    }
+    await page.setViewportSize({width:390,height:844});
+    check(await page.locator('#fullscreen').isEnabled(),'Duo fullscreen was disabled on iPhone');
+    await page.evaluate(() => {
+      document.documentElement.style.setProperty('--safe-top','59px');
+      document.documentElement.style.setProperty('--safe-bottom','34px');
+      window.duoNativeFullscreen=0;
+      document.getElementById('video').webkitEnterFullscreen=()=>{window.duoNativeFullscreen++;};
+    });
+    const safeViews=await page.locator('#views').boundingBox();
+    check(Math.abs(safeViews.y-59)<1 && Math.abs(safeViews.height-(844-59-34))<1,'Duo did not respect iPhone safe areas: '+JSON.stringify(safeViews));
+    await page.locator('#fullscreen').tap();
+    const fullDuo=await page.evaluate(() => ({
+      fullscreen:document.getElementById('player').dataset.fullscreen,
+      software:document.getElementById('player').dataset.softwareFullscreen,
+      nativeCalls:window.duoNativeFullscreen,
+      views:document.getElementById('views').getBoundingClientRect(),
+      controls:document.querySelector('footer.chrome').getBoundingClientRect(),
+    }));
+    check(fullDuo.fullscreen==='true'&&fullDuo.software==='true'&&fullDuo.nativeCalls===0&&
+      Math.abs(fullDuo.views.y)<1&&Math.abs(fullDuo.views.height-844)<1&&fullDuo.controls.bottom<=844.1,
+      'Duo iPhone software fullscreen failed: '+JSON.stringify(fullDuo));
+    await page.locator('#zoom').tap();
+    const contained=await page.evaluate(() => ({
+      fit:document.getElementById('player').dataset.duoFit,
+      pressed:document.getElementById('zoom').getAttribute('aria-pressed'),
+      videos:[...document.querySelectorAll('#views video')].map(v=>({fit:getComputedStyle(v).objectFit,transform:getComputedStyle(v).transform})),
+    }));
+    check(contained.fit==='contain'&&contained.pressed==='false'&&contained.videos.every(v=>v.fit==='contain'&&v.transform==='none'),
+      'Duo fit toggle did not show uncropped videos: '+JSON.stringify(contained));
+    await page.locator('#zoom').tap();
+    check(await page.evaluate(()=>[...document.querySelectorAll('#views video')].every(v=>getComputedStyle(v).objectFit==='cover')),
+      'Duo fit toggle did not restore tile fill');
+    await page.setViewportSize({width:844,height:390});
+    await page.evaluate(() => {
+      document.documentElement.style.setProperty('--safe-top','0px');
+      document.documentElement.style.setProperty('--safe-left','59px');
+      document.documentElement.style.setProperty('--safe-right','59px');
+      document.documentElement.style.setProperty('--safe-bottom','21px');
+    });
+    const landscapeDuo=await layout(2,6);
+    check(landscapeDuo.tiles[0].right===landscapeDuo.tiles[1].x,'iPhone landscape Duo has a seam');
+    await page.locator('#seek-videos').tap();
+    await page.waitForFunction(()=>!document.getElementById('grid-seek-panel').hidden);
+    const seekPanel=await page.evaluate(() => {
+      const panel=document.getElementById('grid-seek-panel').getBoundingClientRect();
+      const rows=[...document.querySelectorAll('.grid-seek-row')].map(r=>r.getBoundingClientRect());
+      return {panel,rows,height:innerHeight,width:innerWidth};
+    });
+    check(seekPanel.panel.top>=0&&seekPanel.panel.bottom<=seekPanel.height+0.5&&
+      seekPanel.rows.length===2&&Math.abs(seekPanel.rows[0].top-seekPanel.rows[1].top)<2&&seekPanel.rows[1].left>seekPanel.rows[0].right-1,
+      'iPhone landscape Duo seek panel clipped or stacked: '+JSON.stringify(seekPanel));
+    await page.setViewportSize({width:734,height:320});
+    const compactPanel=await page.evaluate(()=>({panel:document.getElementById('grid-seek-panel').getBoundingClientRect(),height:innerHeight}));
+    check(compactPanel.panel.top>=0&&compactPanel.panel.bottom<=compactPanel.height+0.5,
+      'Compact Safari landscape Duo seek panel clipped: '+JSON.stringify(compactPanel));
+    await page.screenshot({path:options.reportDir+'/'+options.browser+'-iphone-duo-landscape.png'});
+    await page.locator('#grid-seek-close').tap();
+    await page.setViewportSize({width:390,height:844});
+    await page.evaluate(() => {
+      for (const prop of ['--safe-top','--safe-right','--safe-bottom','--safe-left'])
+        document.documentElement.style.removeProperty(prop);
+    });
+    await page.locator('#fullscreen').tap();
+    check(await page.evaluate(()=>document.getElementById('player').dataset.softwareFullscreen==='false'),'Duo software fullscreen did not exit');
+    pass('iPhone Duo supports software fullscreen, safe-area framing, fit/fill toggle, and landscape seek controls');
     await page.locator('#more').tap(); await page.locator('#layout-two').tap(); await ready(1);
     await page.locator('#mute').tap(); check(await page.locator('#volume-panel').isHidden(),'Single mobile view revived volume popup');
     pass('portrait pairs have no seam and returning to single keeps mobile mute behavior');
+    const host=await mobile.newPage();
+    await host.setContent(`<!doctype html><html><body style="margin:0;background:#111"><iframe id="frame" src="${url}" style="width:358px;height:201px;border:0"></iframe><script>window.messages=[];window.addEventListener('message',e=>window.messages.push(e.data));</script></body></html>`);
+    const frame=host.frameLocator('#frame');
+    await host.waitForFunction(()=>window.messages.some(m=>m&&m.type==='stash-tv:viewport'&&m.mobile===true&&m.layout===1&&m.fullscreen===false));
+    await frame.locator('#layout-two:not([disabled])').waitFor({state:'attached',timeout:15000});
+    await frame.locator('#more').tap(); await frame.locator('#layout-two').tap();
+    await host.waitForFunction(()=>window.messages.some(m=>m&&m.type==='stash-tv:viewport'&&m.mobile===true&&m.layout===2&&m.fullscreen===true));
+    await host.evaluate(()=>document.getElementById('frame').contentWindow.postMessage({type:'stash-tv:exit-fullscreen'},'*'));
+    await host.waitForFunction(()=>window.messages.at(-1)?.fullscreen===false&&window.messages.at(-1)?.layout===2);
+    await host.close();
+    pass('embedded mobile Duo auto-enters software fullscreen and coordinates viewport state with the host');
     await page.goto('about:blank'); page=desktop;
     tv=await page.context().browser().newContext({userAgent:'Mozilla/5.0 (Web0S; Linux/SmartTV) AppleWebKit/537.36 Chrome/87.0.4280.88 Large Screen Safari/537.36 SmartTV/6.0'});
     const tvPage=await tv.newPage(),tvRequests=[];

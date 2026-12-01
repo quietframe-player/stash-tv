@@ -559,33 +559,46 @@ export default async function verifyMobile(page, options) {
     await page.locator('#mute').tap();
     check(await page.evaluate(()=>document.querySelector('#video').muted)===muted,'Mobile unmute did not restore sound');
     results.push({name:'mobile speaker toggles mute without an adjustment popup',passed:true});
-    await page.locator('#fullscreen').tap();
-    await page.waitForTimeout(500);
-    const full = await page.evaluate(()=>!!(document.fullscreenElement||document.webkitFullscreenElement||document.querySelector('#video').webkitDisplayingFullscreen));
-    const capability = await page.evaluate(() => ({
-      page:document.fullscreenEnabled, prefixed:document.webkitFullscreenEnabled,
-      native:typeof document.querySelector('#video').webkitEnterFullscreen,
-      notice:document.querySelector('#notice').textContent,
-    }));
-    if (full) {
-      await page.locator('#fullscreen').tap();
-      await page.waitForTimeout(300);
-      check(!await page.evaluate(()=>!!(document.fullscreenElement||document.webkitFullscreenElement)), 'Fullscreen did not exit');
-      results.push({name:'fullscreen enters and exits in '+options.browser,passed:true});
-    } else {
-      check(options.browser==='webkit' && capability.page!==true && capability.prefixed!==true,
-        'Browser fullscreen failed with supported API: '+JSON.stringify(capability));
-      results.push({name:'WebKit mobile emulation has no native fullscreen implementation',skipped:true,capability});
-    }
     await page.evaluate(() => {
       const player=document.querySelector('#player'), video=document.querySelector('#video');
-      player.requestFullscreen=undefined; player.webkitRequestFullscreen=undefined;
       window.nativeFullscreenCalls=0;
+      window.browserFullscreenCalls=0;
+      player.requestFullscreen=()=>{window.browserFullscreenCalls++; return Promise.resolve();};
+      player.webkitRequestFullscreen=()=>{window.browserFullscreenCalls++;};
       video.webkitEnterFullscreen=()=>{window.nativeFullscreenCalls++;};
     });
     await page.locator('#fullscreen').tap();
-    check(await page.evaluate(()=>window.nativeFullscreenCalls===1), 'iPhone native fullscreen fallback missing');
-    results.push({name:'native video fullscreen fallback contract when page API is unavailable',passed:true});
+    const softwareState = await page.evaluate(() => ({
+      fullscreen: document.querySelector('#player').dataset.fullscreen,
+      software: document.querySelector('#player').dataset.softwareFullscreen,
+      root: document.documentElement.dataset.softwareFullscreen,
+      pressed: document.querySelector('#fullscreen').getAttribute('aria-pressed'),
+      position: getComputedStyle(document.querySelector('#player')).position,
+      nativeCalls: window.nativeFullscreenCalls,
+      browserCalls: window.browserFullscreenCalls,
+      browserElement: !!(document.fullscreenElement || document.webkitFullscreenElement),
+      controlsVisible: getComputedStyle(document.querySelector('footer.chrome')).opacity !== '0',
+    }));
+    check(softwareState.fullscreen==='true' && softwareState.software==='true' && softwareState.root==='true' &&
+      softwareState.pressed==='true' && softwareState.position==='fixed' && softwareState.controlsVisible &&
+      softwareState.nativeCalls===0 && softwareState.browserCalls===0 && !softwareState.browserElement,
+      'Mobile fullscreen did not use software fullscreen with controls available: '+JSON.stringify(softwareState));
+    const wasPaused = (await sample()).paused;
+    await page.locator('#toggle').tap();
+    await page.waitForTimeout(200);
+    check((await sample()).paused!==wasPaused, 'Controls were not usable in mobile software fullscreen');
+    await page.locator('#toggle').tap();
+    await page.waitForTimeout(200);
+    await page.locator('#fullscreen').tap();
+    const exited = await page.evaluate(() => ({
+      fullscreen: document.querySelector('#player').dataset.fullscreen,
+      software: document.querySelector('#player').dataset.softwareFullscreen,
+      root: document.documentElement.dataset.softwareFullscreen,
+      pressed: document.querySelector('#fullscreen').getAttribute('aria-pressed'),
+    }));
+    check(exited.fullscreen==='false' && exited.software==='false' && exited.root==='false' && exited.pressed==='false',
+      'Mobile software fullscreen did not exit: '+JSON.stringify(exited));
+    results.push({name:'mobile uses software fullscreen without native video takeover while keeping controls interactive',passed:true});
     for (const size of [{width:844,height:390},{width:667,height:375}]) {
       await page.setViewportSize(size);
       const overflow=await page.locator('nav button').evaluateAll(elements=>elements.filter(el=>el.getClientRects().length).some(el=>{const r=el.getBoundingClientRect();return r.right>innerWidth||r.left<0||r.bottom>innerHeight;}));

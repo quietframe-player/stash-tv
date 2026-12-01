@@ -14,6 +14,7 @@ import {
   truncatedWebmFallback,
   streamChoices,
   supportsMultiview,
+  prefersSoftwareFullscreen,
   timeLabel,
 } from "../plugins/stash-tv/web/player.js";
 
@@ -23,6 +24,39 @@ test("LG webOS and NetCast keep one native stream while other browsers allow mul
   expect(supportsMultiview("Mozilla/5.0 (Linux; U; NetCast)" )).toBe(false);
   expect(supportsMultiview("Mozilla/5.0 (iPhone) Version/26.0 Mobile Safari" )).toBe(true);
   expect(supportsMultiview("Mozilla/5.0 (Macintosh) Chrome/140.0.0.0" )).toBe(true);
+});
+
+test("software fullscreen applies only on mobile browsers while desktop and TVs keep browser fullscreen", () => {
+  expect(prefersSoftwareFullscreen({
+    userAgent: "Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1",
+    platform: "iPhone",
+    maxTouchPoints: 5,
+    coarsePointer: true,
+  })).toBe(true);
+  expect(prefersSoftwareFullscreen({
+    userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 Safari/605.1.15",
+    platform: "MacIntel",
+    maxTouchPoints: 5,
+    coarsePointer: true,
+  })).toBe(true);
+  expect(prefersSoftwareFullscreen({
+    userAgent: "Mozilla/5.0 (Linux; Android 16; Pixel 10) AppleWebKit/537.36 Chrome/140.0.0.0 Mobile Safari/537.36",
+    platform: "Linux armv8l",
+    maxTouchPoints: 5,
+    coarsePointer: true,
+  })).toBe(true);
+  expect(prefersSoftwareFullscreen({
+    userAgent: "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/140.0.0.0 Safari/537.36",
+    platform: "MacIntel",
+    maxTouchPoints: 0,
+    coarsePointer: false,
+  })).toBe(false);
+  expect(prefersSoftwareFullscreen({
+    userAgent: "Mozilla/5.0 (Web0S; Linux/SmartTV) AppleWebKit/537.36 Chrome/108.0.0.0 Large Screen Safari/537.36",
+    platform: "Linux armv7l",
+    maxTouchPoints: 0,
+    coarsePointer: true,
+  })).toBe(false);
 });
 
 test("markers preserve points, bounded overlaps, tag labels, and fractional boundaries", () => {
