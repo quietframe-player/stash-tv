@@ -2,7 +2,7 @@ import { expect, test } from "bun:test";
 import { readFileSync } from "node:fs";
 import { runInNewContext } from "node:vm";
 
-function cacheWorker(estimate = async () => ({ quota: 8 * 1024 ** 3, usage: 0 }), network = () => { throw new Error("Unexpected network read"); }) {
+function cacheWorker(estimate = async () => ({ quota: 8 * 1024 ** 3, usage: 0 }), network = () => { throw new Error("Unexpected network read"); }, userAgent = "Mozilla/5.0 Chrome/140.0.0.0 Safari/537.36") {
   const data = new Map(), handlers = {};
   let chunkReads = 0;
   const cache = {
@@ -16,9 +16,10 @@ function cacheWorker(estimate = async () => ({ quota: 8 * 1024 ** 3, usage: 0 })
     delete: async key => data.delete(String(key)),
   };
   const location = new URL("https://stash.example/plugin/stash-tv/assets/media-worker.js");
+  const nav = { storage: { estimate }, userAgent };
   runInNewContext(readFileSync(new URL("../plugins/stash-tv/web/media-worker.js", import.meta.url), "utf8"), {
-    self: { location, addEventListener: (type, handler) => { handlers[type] = handler; } },
-    location, navigator: { storage: { estimate } }, caches: { open: async () => cache },
+    self: { location, navigator: nav, addEventListener: (type, handler) => { handlers[type] = handler; } },
+    location, navigator: nav, caches: { open: async () => cache },
     crypto, TextEncoder, URL, Response, Headers, Uint8Array, Uint32Array, AbortController, ReadableStream, fetch: network,
   });
   return {
@@ -135,4 +136,35 @@ test("open-ended reads cap to the contiguous cached prefix and hand off uncached
   const tailResponse = await worker.fetch({ method: "GET", destination: "video", url: urls[0], headers: new Headers({ Range: "bytes=" + (checkpointStart + checkpointLen) + "-" }) });
   expect(tailResponse.headers.get("X-Stash-TV-Cache")).toBeNull();
   expect(passthrough).toEqual(["bytes=7340032-"]);
+});
+
+test("non-Chromium open-ended reads preserve full stream length so WebKit does not signal premature EOS", async () => {
+  const total = 4 * 1024 ** 2;
+  const cachedLen = 1024 ** 2;
+  const prepared = {
+    url: urls[0],
+    bytes: cachedLen,
+    total,
+    mime: "video/mp4",
+    modified: "",
+    signature: "webkit-partial",
+    seconds: 0,
+    ranges: [{ start: 0, end: cachedLen - 1, data: new ArrayBuffer(cachedLen) }],
+  };
+  const worker = cacheWorker(
+    undefined,
+    async (url, options) => {
+      const range = options.headers.get("Range");
+      const [, start, end] = /^bytes=(\d+)-(\d+)$/.exec(range).map(Number);
+      return new Response(new Uint8Array(end - start + 1), {
+        status: 206,
+        headers: { "Content-Range": "bytes " + start + "-" + end + "/" + total },
+      });
+    },
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1",
+  );
+  await worker.request({ type: "store", urls, prepared });
+  const response = await worker.fetch({ method: "GET", destination: "video", url: urls[0], headers: new Headers({ Range: "bytes=0-" }) });
+  expect(response.headers.get("Content-Range")).toBe("bytes 0-" + (total - 1) + "/" + total);
+  expect((await response.arrayBuffer()).byteLength).toBe(total);
 });

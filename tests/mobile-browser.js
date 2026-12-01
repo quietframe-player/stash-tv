@@ -604,11 +604,9 @@ export default async function verifyMobile(page, options) {
     await ready();
     check(Math.abs((await sample()).time - rotatedBar.max * 0.65) < 1.5, 'Rotated software fullscreen seek drag did not commit');
     await page.setViewportSize({ width: 844, height: 390 });
-    check(await page.evaluate(() => document.querySelector('#player').dataset.softwareRotated === 'false'),
-      'Physical landscape rotation did not unrotate software fullscreen');
+    await page.waitForFunction(() => document.querySelector('#player').dataset.softwareRotated === 'false');
     await page.setViewportSize({ width: 390, height: 844 });
-    check(await page.evaluate(() => document.querySelector('#player').dataset.softwareRotated === 'true'),
-      'Returning to portrait did not restore rotated software fullscreen');
+    await page.waitForFunction(() => document.querySelector('#player').dataset.softwareRotated === 'true');
     await page.locator('#fullscreen').tap();
     const exited = await page.evaluate(() => ({
       fullscreen: document.querySelector('#player').dataset.fullscreen,

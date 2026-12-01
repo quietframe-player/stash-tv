@@ -2509,6 +2509,7 @@ async function boot() {
   }
   window.addEventListener("resize", onViewportResize);
   window.visualViewport?.addEventListener("resize", onViewportResize);
+  matchMedia("(orientation: landscape)").addEventListener?.("change", onViewportResize);
   document.addEventListener("keydown", function (event) {
     if (
       event.ctrlKey ||

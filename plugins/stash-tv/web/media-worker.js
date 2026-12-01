@@ -137,12 +137,17 @@ self.addEventListener("fetch", event => {
         (ifRange && ifRange !== entry.modified)) return fetch(request);
     let end = requestedEnd;
     if (!match[2]) {
-      // Serve only the contiguous cached run at start so the browser streams uncached bytes
-      // natively instead of pumping multi-gigabyte video through JS ReadableStream.
+      // If start itself is uncached, stream natively instead of pumping through JS.
       if (ranges[0].start > start) return fetch(request);
-      end = Math.min(requestedEnd, ranges[0].end);
-      for (let i = 1; i < ranges.length && ranges[i].start <= end + 1; i++)
-        end = Math.min(requestedEnd, Math.max(end, ranges[i].end));
+      // Chromium natively follows bounded 206 responses with a native Range read for the tail,
+      // avoiding multi-gigabyte JS ReadableStream pumping; WebKit/GStreamer treats shorter
+      // open-ended 206 responses as EOS, so keep full length on non-Chromium engines.
+      const chromium = /\b(?:Chrome|Chromium|Edg|OPR)\//.test(self.navigator?.userAgent || "");
+      if (chromium) {
+        end = Math.min(requestedEnd, ranges[0].end);
+        for (let i = 1; i < ranges.length && ranges[i].start <= end + 1; i++)
+          end = Math.min(requestedEnd, Math.max(end, ranges[i].end));
+      }
     }
     const controller = new AbortController();
     let cursor = start, reader = null, remaining = 0;
