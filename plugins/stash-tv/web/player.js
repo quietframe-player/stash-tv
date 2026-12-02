@@ -1024,6 +1024,14 @@ async function boot() {
       ["ready", "playing", "paused"].includes(state.phase);
   }
 
+  function syncActiveStreams() {
+    if (!buffer) return;
+    const urls = [...byId("views").querySelectorAll("video")]
+      .map(tile => tile.getAttribute("src") ? (tile.currentSrc || tile.src) : "")
+      .filter(Boolean);
+    buffer.keepActive(urls);
+  }
+
   function pauseNeighbours() {
     ++bufferPlan;
     preparationAllowed = null;
@@ -1033,8 +1041,8 @@ async function boot() {
   function updatePreparation() {
     if (!buffer || preparationAllowed === null || !canWarmNeighbours()) return;
     // Wait for a reserve before competing for bandwidth, then stop before a tile runs dry.
-    const low = state.layout > 1 ? 6 : 2;
-    const high = state.layout > 1 ? 10 : 4;
+    const low = state.layout > 1 ? 6 : 4;
+    const high = state.layout > 1 ? 10 : 8;
     const seconds = preparationAllowed ? low : high;
     const allowed = [...byId("views").querySelectorAll("video")].every(function (tile) {
       if (tile.paused || tile.ended) return true;
@@ -1062,7 +1070,9 @@ async function boot() {
       return index < 0 || index >= queue.ids.length ? [] : [{ id: queue.ids[index], current: direction === 0 }];
     });
     const decodeFrame = state.layout === 1;
-    const startupBytes = state.layout === 1 ? 24 * 1024 * 1024 : isMobilePlayer() ? 8 * 1024 * 1024 : 12 * 1024 * 1024;
+    const startupBytes = state.layout === 1
+      ? (isMobilePlayer() ? 12 * 1024 * 1024 : 24 * 1024 * 1024)
+      : (isMobilePlayer() ? 8 * 1024 * 1024 : 12 * 1024 * 1024);
     const startupSeconds = state.layout === 1 ? 6 : 3;
     const items = (await Promise.all(neighbours.map(async neighbour => {
       try {
@@ -1173,6 +1183,7 @@ async function boot() {
     player.dataset.frameDecoded = "false";
     positionVideo(0.5);
     video.load();
+    syncActiveStreams();
     phase("loading", "Loading scene...");
     showControls();
     if (state.layout > 1) getStill(id).then(frame => {
@@ -1395,7 +1406,7 @@ async function boot() {
             state.wantsPlay = true;
             loadScene();
           },
-          changed: () => setBuffering(state.buffering),
+          changed: () => { syncActiveStreams(); setBuffering(state.buffering); },
           neighboursChanged: warmNeighbours,
           ids: () => state.queue.ids,
           primary: () => state.queue.ids[state.queue.index],
@@ -1524,6 +1535,7 @@ async function boot() {
     video.removeAttribute("src");
     video.removeAttribute("poster");
     video.load();
+    syncActiveStreams();
     cache.delete(id);
     stills.delete(id);
     buffer?.update([]);

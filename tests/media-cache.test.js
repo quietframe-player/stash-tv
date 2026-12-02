@@ -23,7 +23,17 @@ function cacheWorker(estimate = async () => ({ quota: 8 * 1024 ** 3, usage: 0 })
     crypto, TextEncoder, URL, Response, Headers, Uint8Array, Uint32Array, AbortController, ReadableStream, fetch: network,
   });
   return {
-    fetch: request => new Promise(resolve => handlers.fetch({ request, respondWith: response => resolve(response) })),
+    fetch: request => {
+      let responded = null;
+      handlers.fetch({ request, respondWith: response => { responded = response; } });
+      return responded ? Promise.resolve(responded) : Promise.resolve(null);
+    },
+    notify: input => {
+      handlers.message({
+        data: input, source: { url: "https://stash.example/plugin/stash-tv/assets/index.html" },
+        ports: [], waitUntil: () => {},
+      });
+    },
     evictChunk: start => { for (const key of data.keys()) if (key.endsWith("/" + start)) data.delete(key); },
     chunkReads: () => chunkReads,
     async request(input) {
@@ -96,7 +106,7 @@ test("native reads stay byte accurate across bounded chunks and in-flight evicti
   expect(requests).toEqual(["bytes=2097152-4194303"]);
 });
 
-test("open-ended reads cap to the contiguous cached prefix and hand off uncached tails natively", async () => {
+test("cache misses and uncached seeks bypass the Service Worker synchronously without respondWith", async () => {
   const total = 10 * 1024 ** 2;
   const headerLen = 1024 ** 2;
   const checkpointStart = 5 * 1024 ** 2;
@@ -114,32 +124,31 @@ test("open-ended reads cap to the contiguous cached prefix and hand off uncached
       { start: checkpointStart, end: checkpointStart + checkpointLen - 1, data: new ArrayBuffer(checkpointLen) },
     ],
   };
-  const passthrough = [];
-  const worker = cacheWorker(undefined, async (request) => {
-    const range = request.headers.get("Range");
-    passthrough.push(range);
-    return new Response(new Uint8Array(16), { status: 206, headers: { "Content-Range": "bytes 7340032-7340047/" + total } });
-  });
+  const worker = cacheWorker();
+  // Uncached scene bypasses SW synchronously (returns null instead of calling respondWith)
+  const miss = await worker.fetch({ method: "GET", destination: "video", url: urls[1], headers: new Headers({ Range: "bytes=0-" }) });
+  expect(miss).toBeNull();
+
   await worker.request({ type: "store", urls, prepared });
   const headerResponse = await worker.fetch({ method: "GET", destination: "video", url: urls[0], headers: new Headers({ Range: "bytes=0-" }) });
   expect(headerResponse.status).toBe(206);
   expect(headerResponse.headers.get("Content-Range")).toBe("bytes 0-" + (headerLen - 1) + "/" + total);
   expect(headerResponse.headers.get("X-Stash-TV-Cache")).toBe("hit");
   expect((await headerResponse.arrayBuffer()).byteLength).toBe(headerLen);
-  expect(passthrough).toEqual([]);
 
   const checkpointResponse = await worker.fetch({ method: "GET", destination: "video", url: urls[0], headers: new Headers({ Range: "bytes=" + checkpointStart + "-" }) });
   expect(checkpointResponse.headers.get("Content-Range")).toBe("bytes " + checkpointStart + "-" + (checkpointStart + checkpointLen - 1) + "/" + total);
   expect((await checkpointResponse.arrayBuffer()).byteLength).toBe(checkpointLen);
-  expect(passthrough).toEqual([]);
 
-  const tailResponse = await worker.fetch({ method: "GET", destination: "video", url: urls[0], headers: new Headers({ Range: "bytes=" + (checkpointStart + checkpointLen) + "-" }) });
-  expect(tailResponse.headers.get("X-Stash-TV-Cache")).toBeNull();
-  expect(passthrough).toEqual(["bytes=7340032-"]);
+  // Seek into uncached gap or tail bypasses SW synchronously (no respondWith)
+  const gapMiss = await worker.fetch({ method: "GET", destination: "video", url: urls[0], headers: new Headers({ Range: "bytes=" + (headerLen + 100) + "-" }) });
+  expect(gapMiss).toBeNull();
+  const tailMiss = await worker.fetch({ method: "GET", destination: "video", url: urls[0], headers: new Headers({ Range: "bytes=" + (checkpointStart + checkpointLen) + "-" }) });
+  expect(tailMiss).toBeNull();
 });
 
-test("non-Chromium open-ended reads preserve full stream length so WebKit does not signal premature EOS", async () => {
-  const total = 4 * 1024 ** 2;
+test("non-Chromium open-ended reads preserve full stream length while bounding upstream fetches to 4 MiB chunks", async () => {
+  const total = 10 * 1024 ** 2;
   const cachedLen = 1024 ** 2;
   const prepared = {
     url: urls[0],
@@ -151,20 +160,66 @@ test("non-Chromium open-ended reads preserve full stream length so WebKit does n
     seconds: 0,
     ranges: [{ start: 0, end: cachedLen - 1, data: new ArrayBuffer(cachedLen) }],
   };
+  const upstreamRanges = [];
   const worker = cacheWorker(
     undefined,
     async (url, options) => {
       const range = options.headers.get("Range");
+      upstreamRanges.push(range);
       const [, start, end] = /^bytes=(\d+)-(\d+)$/.exec(range).map(Number);
       return new Response(new Uint8Array(end - start + 1), {
         status: 206,
         headers: { "Content-Range": "bytes " + start + "-" + end + "/" + total },
       });
     },
-    "Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1",
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/140.0.0.0 Mobile/15E148 Safari/604.1",
   );
   await worker.request({ type: "store", urls, prepared });
   const response = await worker.fetch({ method: "GET", destination: "video", url: urls[0], headers: new Headers({ Range: "bytes=0-" }) });
   expect(response.headers.get("Content-Range")).toBe("bytes 0-" + (total - 1) + "/" + total);
   expect((await response.arrayBuffer()).byteLength).toBe(total);
+  // Upstream continuation fetches must each be <= 4 MiB so no HTTP/1.1 socket stays pinned
+  expect(upstreamRanges).toEqual([
+    "bytes=1048576-5242879",
+    "bytes=5242880-9437183",
+    "bytes=9437184-10485759",
+  ]);
+});
+
+test("active message aborts open streams for inactive videos immediately", async () => {
+  const total = 12 * 1024 ** 2;
+  const cachedLen = 1024 ** 2;
+  const prepared = {
+    url: urls[0],
+    bytes: cachedLen,
+    total,
+    mime: "video/mp4",
+    modified: "",
+    signature: "abort-test",
+    seconds: 0,
+    ranges: [{ start: 0, end: cachedLen - 1, data: new ArrayBuffer(cachedLen) }],
+  };
+  let aborted = false;
+  const worker = cacheWorker(
+    undefined,
+    async (url, options) => {
+      options.signal.addEventListener("abort", () => { aborted = true; });
+      return new Response(new ReadableStream({
+        pull() { return new Promise(() => {}); },
+      }), {
+        status: 206,
+        headers: { "Content-Range": "bytes 1048576-5242879/" + total },
+      });
+    },
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1",
+  );
+  await worker.request({ type: "store", urls, prepared });
+  const response = await worker.fetch({ method: "GET", destination: "video", url: urls[0], headers: new Headers({ Range: "bytes=0-" }) });
+  const reader = response.body.getReader();
+  await reader.read(); // read cached chunk
+  const pending = reader.read().catch(() => "errored"); // starts upstream fetch
+  await new Promise(r => setTimeout(r, 10));
+  worker.notify({ type: "active", urls: [urls[1]] });
+  expect(await pending).toBe("errored");
+  expect(aborted).toBe(true);
 });

@@ -2,12 +2,16 @@ const CACHE = "stash-tv-media-v1";
 const LIMIT = 1024 * 1024 * 1024;
 const ITEM_LIMIT = 64 * 1024 * 1024;
 const CHUNK = 2 * 1024 * 1024;
+const UPSTREAM_CHUNK = 4 * 1024 * 1024;
+const MAX_LARGE_STREAMS_PER_URL = 2;
 const TTL = 10 * 60 * 1000;
 const root = new URL("./_media/", self.location.href);
 let writes = Promise.resolve();
 let cachePromise = null;
 let indexMap = null;
 let indexLoad = null;
+const urlMap = new Map();
+const activeStreams = new Map();
 
 function openCache() { return cachePromise ||= caches.open(CACHE); }
 async function hash(url) {
@@ -17,6 +21,26 @@ async function hash(url) {
 function key(id, part = "index") { return new URL(id + "/" + part, root).href; }
 function rangeKey(entry, range) {
   return key(entry.id, (entry.revision ? entry.revision + "/" : "") + range.start);
+}
+function abortInactiveStreams(keepUrls) {
+  const keep = new Set(keepUrls || []);
+  for (const [streamUrl, set] of activeStreams) {
+    if (keep.has(streamUrl)) continue;
+    for (const handle of [...set]) handle.abort();
+  }
+}
+function trackStream(streamUrl, handle) {
+  let set = activeStreams.get(streamUrl);
+  if (!set) { set = new Set(); activeStreams.set(streamUrl, set); }
+  if (handle.large) {
+    const existing = [...set].filter(item => item.large);
+    while (existing.length >= MAX_LARGE_STREAMS_PER_URL) existing.shift().abort();
+  }
+  set.add(handle);
+  return () => {
+    set.delete(handle);
+    if (!set.size) activeStreams.delete(streamUrl);
+  };
 }
 async function entries(cache) {
   const keys = await cache.keys();
@@ -31,8 +55,23 @@ async function loadIndexes(cache) {
   }).finally(() => { indexLoad = null; });
   return indexLoad;
 }
+async function syncUrlMap(urlList) {
+  if (!indexMap) return;
+  for (const [mappedUrl, mappedEntry] of urlMap) {
+    const current = indexMap.get(mappedEntry.id);
+    if (!current || current.revision !== mappedEntry.revision) urlMap.delete(mappedUrl);
+  }
+  for (const rawUrl of urlList || []) {
+    if (typeof rawUrl !== "string") continue;
+    const id = await hash(rawUrl);
+    const entry = indexMap.get(id);
+    if (entry) urlMap.set(rawUrl, entry);
+    else urlMap.delete(rawUrl);
+  }
+}
 async function remove(cache, entry) {
   indexMap?.delete(entry.id);
+  for (const [mappedUrl, mappedEntry] of urlMap) if (mappedEntry.id === entry.id) urlMap.delete(mappedUrl);
   await Promise.all([cache.delete(entry.key), ...entry.ranges.map(range => cache.delete(rangeKey(entry, range)))]);
 }
 async function budget(cache) {
@@ -60,22 +99,32 @@ async function prune(cache, wanted, limit, slots = 4) {
       retained.push({ signature: entry.signature, seconds: entry.seconds });
     }
   }
-  for (const request of await cache.keys()) if (!keep.has(request.url)) await cache.delete(request);
+  for (const request of await cache.keys()) if (!keep.has(request.url)) await cache.delete(request.url);
   return { bytes, count, retained };
 }
 self.addEventListener("install", event => event.waitUntil(self.skipWaiting()));
 self.addEventListener("activate", event => event.waitUntil(self.clients.claim()));
 self.addEventListener("message", event => {
+  if (!event.source?.url?.startsWith(new URL("./", self.location.href).href)) return;
+  const input = event.data;
+  if (input?.type === "active") {
+    abortInactiveStreams(input.urls);
+    return;
+  }
   const port = event.ports[0];
-  if (!port || !event.source?.url?.startsWith(new URL("./", self.location.href).href)) return;
+  if (!port) return;
+  if (input?.type === "retain" && Array.isArray(input.activeUrls)) abortInactiveStreams(input.activeUrls);
   writes = writes.catch(() => {}).then(async () => {
     const cache = await openCache();
     await loadIndexes(cache);
-    const input = event.data;
     const limit = await budget(cache);
     const wanted = await Promise.all((input.urls || []).slice(0, 16).map(hash));
     const slots = Math.max(4, wanted.length);
-    if (input.type === "retain") return { ...await prune(cache, wanted, limit, slots), limit };
+    if (input.type === "retain") {
+      const stats = await prune(cache, wanted, limit, slots);
+      await syncUrlMap(input.urls);
+      return { ...stats, limit };
+    }
     if (input.type === "store") {
       const value = input.prepared;
       const url = new URL(value.url);
@@ -88,8 +137,11 @@ self.addEventListener("message", event => {
       const priority = wanted.indexOf(id);
       const higher = (await entries(cache)).filter(entry => entry.id !== id &&
         Date.now() - entry.stored <= TTL && wanted.includes(entry.id) && wanted.indexOf(entry.id) < priority);
-      if (priority < 0 || higher.length >= slots || higher.reduce((sum, entry) => sum + entry.bytes, 0) + value.bytes > limit)
-        return { ...await prune(cache, wanted, limit, slots), limit, stored: false };
+      if (priority < 0 || higher.length >= slots || higher.reduce((sum, entry) => sum + entry.bytes, 0) + value.bytes > limit) {
+        const stats = await prune(cache, wanted, limit, slots);
+        await syncUrlMap(input.urls);
+        return { ...stats, limit, stored: false };
+      }
       const old = await cache.match(key(id));
       if (old) await remove(cache, { ...(await old.json()), key: key(id) });
       const revision = crypto.getRandomValues(new Uint32Array(4)).join("-");
@@ -106,13 +158,17 @@ self.addEventListener("message", event => {
           modified: value.modified, ranges: entry.ranges, bytes: value.bytes, signature: value.signature, seconds: value.seconds, stored: Date.now() };
         await cache.put(key(id), new Response(JSON.stringify(record),
         { headers: { "Content-Type": "application/json" } }));
-        indexMap?.set(id, { ...record, key: key(id) });
+        const mapped = { ...record, key: key(id) };
+        indexMap?.set(id, mapped);
+        urlMap.set(url.href, mapped);
       } catch (error) {
         await remove(cache, { ...entry, key: key(id) });
         throw error;
       }
     }
-    return { ...await prune(cache, wanted, limit, slots), limit, stored: true };
+    const stats = await prune(cache, wanted, limit, slots);
+    await syncUrlMap(input.urls);
+    return { ...stats, limit, stored: true };
   });
   event.waitUntil(writes.then(result => port.postMessage({ result }), error => port.postMessage({ error: error.message })));
 });
@@ -123,44 +179,57 @@ self.addEventListener("fetch", event => {
   const match = /^bytes=(\d+)-(\d*)$/.exec(request.headers.get("Range") || "");
   if (request.method !== "GET" || request.destination !== "video" || !match ||
       url.origin !== self.location.origin || !/\/scene\/\d+\/stream$/.test(url.pathname)) return;
+  // Bypass the Service Worker synchronously on cache misses and uncached seeks so
+  // native media loaders (especially iOS/WebKit over HTTP/1.1) never leak SW fetches.
+  const entry = urlMap.get(url.href);
+  if (!entry || Date.now() - entry.stored > TTL) return;
+  const ifRange = request.headers.get("If-Range");
+  if (ifRange && ifRange !== entry.modified) return;
+  const start = Number(match[1]);
+  const requestedEnd = match[2] ? Math.min(Number(match[2]), entry.total - 1) : entry.total - 1;
+  if (start > requestedEnd) return;
+  const ranges = entry.ranges.filter(range => range.end >= start && range.start <= requestedEnd).sort((a, b) => a.start - b.start);
+  if (!ranges.length || ranges[0].start > start) return;
+  let end = requestedEnd;
+  if (!match[2]) {
+    // Chromium natively follows bounded 206 responses with a native Range read for the tail,
+    // avoiding JS ReadableStream pumping; WebKit/GStreamer treats shorter open-ended 206
+    // responses as EOS, so preserve full length while fetching upstream in bounded chunks.
+    const chromium = /\b(?:Chrome|Chromium|Edg|OPR)\//.test(self.navigator?.userAgent || "");
+    if (chromium) {
+      end = Math.min(requestedEnd, ranges[0].end);
+      for (let i = 1; i < ranges.length && ranges[i].start <= end + 1; i++)
+        end = Math.min(requestedEnd, Math.max(end, ranges[i].end));
+    }
+  }
   event.respondWith((async () => {
     const cache = await openCache();
-    const map = await loadIndexes(cache);
-    const id = await hash(request.url);
-    const entry = map.get(id);
-    if (!entry) return fetch(request);
-    const start = Number(match[1]);
-    const requestedEnd = match[2] ? Math.min(Number(match[2]), entry.total - 1) : entry.total - 1;
-    const ranges = entry.ranges.filter(range => range.end >= start && range.start <= requestedEnd).sort((a, b) => a.start - b.start);
-    const ifRange = request.headers.get("If-Range");
-    if (Date.now() - entry.stored > TTL || start > requestedEnd || !ranges.length ||
-        (ifRange && ifRange !== entry.modified)) return fetch(request);
-    let end = requestedEnd;
-    if (!match[2]) {
-      // If start itself is uncached, stream natively instead of pumping through JS.
-      if (ranges[0].start > start) return fetch(request);
-      // Chromium natively follows bounded 206 responses with a native Range read for the tail,
-      // avoiding multi-gigabyte JS ReadableStream pumping; WebKit/GStreamer treats shorter
-      // open-ended 206 responses as EOS, so keep full length on non-Chromium engines.
-      const chromium = /\b(?:Chrome|Chromium|Edg|OPR)\//.test(self.navigator?.userAgent || "");
-      if (chromium) {
-        end = Math.min(requestedEnd, ranges[0].end);
-        for (let i = 1; i < ranges.length && ranges[i].start <= end + 1; i++)
-          end = Math.min(requestedEnd, Math.max(end, ranges[i].end));
-      }
-    }
     const controller = new AbortController();
-    let cursor = start, reader = null, remaining = 0;
+    let cursor = start, reader = null, remaining = 0, closed = false;
+    let untrack = () => {};
+    const abort = () => {
+      if (closed) return;
+      closed = true;
+      untrack();
+      controller.abort();
+      reader?.cancel().catch(() => {});
+    };
+    untrack = trackStream(url.href, { abort, large: end - start + 1 > UPSTREAM_CHUNK });
+    if (request.signal) {
+      if (request.signal.aborted) abort();
+      else request.signal.addEventListener("abort", abort, { once: true });
+    }
     const stream = new ReadableStream({
       async pull(output) {
         try {
+          if (closed || controller.signal.aborted) { output.error(new Error("Stream aborted")); return; }
           if (reader) {
             const value = await reader.read();
             if (!value.done) { cursor += value.value.byteLength; remaining -= value.value.byteLength; output.enqueue(value.value); return; }
             reader = null;
             if (remaining !== 0) throw new Error("Incomplete original stream");
           }
-          if (cursor > end) { output.close(); return; }
+          if (cursor > end) { closed = true; untrack(); output.close(); return; }
           const chunk = ranges.find(range => range.start <= cursor && range.end >= cursor);
           if (chunk) {
             const last = Math.min(end, chunk.end);
@@ -174,7 +243,9 @@ self.addEventListener("fetch", event => {
             }
           }
           const next = ranges.find(range => range.start > cursor);
-          const last = chunk ? Math.min(end, chunk.end) : next ? Math.min(end, next.start - 1) : end;
+          const gapEnd = chunk ? Math.min(end, chunk.end) : next ? Math.min(end, next.start - 1) : end;
+          // Bound every upstream range fetch so abandoned streams never pin HTTP/1.1 sockets.
+          const last = Math.min(gapEnd, cursor + UPSTREAM_CHUNK - 1);
           const headers = new Headers(request.headers);
           headers.set("Range", "bytes=" + cursor + "-" + last);
           const response = await fetch(request.url, { headers, credentials: "same-origin", signal: controller.signal });
@@ -186,9 +257,9 @@ self.addEventListener("fetch", event => {
           if (value.done) throw new Error("Empty original stream");
           cursor += value.value.byteLength; remaining -= value.value.byteLength;
           output.enqueue(value.value);
-        } catch (error) { controller.abort(); output.error(error); }
+        } catch (error) { abort(); output.error(error); }
       },
-      cancel() { controller.abort(); return reader?.cancel().catch(() => {}); },
+      cancel() { abort(); },
     });
     const headers = { "Content-Type": entry.mime, "Accept-Ranges": "bytes", "Cache-Control": "no-store",
       "Content-Range": "bytes " + start + "-" + end + "/" + entry.total,

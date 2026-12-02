@@ -37,7 +37,9 @@ export default async function verifyPlugin(page, options) {
     results.push({ name: 'server-backed deletion opt-in', passed: true });
     await config({ username: 'integration', password: 'isolated-test-password' });
     await page.context().clearCookies();
-    await page.goto(link.href, { waitUntil: 'commit' });
+    const authURL = new URL(link.href);
+    authURL.searchParams.set('auth', '1');
+    await page.goto(authURL.href);
     await page.locator('#username').waitFor();
     check(!await page.locator('#video').count(), 'Plugin assets bypassed Stash authentication');
     await page.locator('#username').fill('integration');

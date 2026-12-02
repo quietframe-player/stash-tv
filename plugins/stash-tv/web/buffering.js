@@ -83,16 +83,19 @@ export async function createBuffer(onPrepared, onStatus) {
       for (const key of done.keys()) if (!wanted.has(key)) done.delete(key);
       for (const key of skipped) if (!wanted.has(key)) skipped.delete(key);
       if (active && !wanted.has(identity(active.item))) worker.postMessage({ type: "cancel" });
-      request({ type: "retain", urls: items.map(item => item.url) }).then(stats => {
+      request({ type: "retain", urls: items.map(item => item.url), activeUrls: items.filter(item => item.current).map(item => item.url) }).then(stats => {
         retained(stats); run();
       }).catch(() => {});
       run();
+    },
+    keepActive(urls) {
+      navigator.serviceWorker.controller?.postMessage({ type: "active", urls });
     },
     pause(value) {
       paused = value;
       if (paused && active) worker.postMessage({ type: "cancel" });
       if (!paused) run();
     },
-    dispose() { disposed = true; worker.terminate(); },
+    dispose() { disposed = true; navigator.serviceWorker.controller?.postMessage({ type: "active", urls: [] }); worker.terminate(); },
   };
 }
