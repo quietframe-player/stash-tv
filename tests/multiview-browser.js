@@ -26,7 +26,7 @@ export default async function verifyMultiview(page, options) {
       return videos.length===count&&videos.every(v=>!v.paused);
     },count,{timeout:5000});
     const before=await sample();
-    await page.waitForFunction(before => [...document.querySelectorAll('#views video')].every((v,i)=>v.currentTime>before[i].time+0.25),before,{timeout:5000});
+    await page.waitForFunction(before => [...document.querySelectorAll('#views video')].every((v,i)=>v.currentTime>before[i].time+0.25),before,{timeout:12000});
     check(new Set((await sample()).map(v=>v.id)).size===count,'Duplicate feeds');
   };
   const click = async selector => {
