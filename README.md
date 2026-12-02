@@ -85,12 +85,16 @@ multiview notifies the host to expand the player viewport.
 
 | Key | Action |
 | --- | --- |
-| Space / LG Yellow | Pause or play |
+| Space / K / LG Yellow | Pause or play (hold Space or video while playing for 2× speed) |
 | Enter / LG OK | Enter fullscreen |
-| Left / Right, A / D | Seek backward / forward 10 seconds |
+| Left / Right, A / D, J / L | Seek backward / forward 10 seconds |
 | Shift+A / Shift+D | Seek backward / forward 60 seconds |
 | 0–9 | Jump to 0%–90% of the video |
 | W / S | Volume up / down by 5% |
+| M | Mute or unmute |
+| I | Toggle Picture-in-Picture (single view) |
+| , / . | Step backward / forward one frame while paused |
+| < / > | Decrease / increase playback speed |
 | F / LG Blue | Next video |
 | Shift+F / LG Red | Previous video |
 | Up / Down | Next / previous video with a vertical transition |
@@ -188,9 +192,10 @@ filling the screen by cropping its edges. The choice stays active between videos
 In Fill mode, drag left or right to move the cropped video with your finger.
 Panning stops at the image edges. Each new video starts centered, and switching
 back to Fit restores the whole frame. Vertical swipes still change videos.
-Fullscreen uses the browser API when available and the native video player on iPhones
-that only support video fullscreen. Native iPhone fullscreen uses Apple's controls;
-custom gestures remain available in the inline player.
+Fullscreen uses browser fullscreen on desktop and TVs, and rotated software fullscreen on
+phones so playback controls, gestures, and multiview remain interactive without native iOS
+video takeover. Pulling your finger vertically away from the seek bar while dragging engages
+fine scrubbing (0.5×, 0.25×, and 0.1× precision) for long videos.
 
 ## Scene markers
 
