@@ -508,9 +508,11 @@ async function boot() {
         keepalive: !!keepalive,
       });
       if (response.status === 401) {
-        const login = new URL("login", baseURL);
-        login.searchParams.set("returnURL", location.pathname + location.search);
-        location.replace(login.href);
+        if (!keepalive) {
+          const login = new URL("login", baseURL);
+          login.searchParams.set("returnURL", location.pathname + location.search);
+          location.replace(login.href);
+        }
         throw new Error("Sign in to Stash to continue.");
       }
       if (!response.ok) throw new Error("Stash request failed (" + response.status + ").");
