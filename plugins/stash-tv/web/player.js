@@ -137,9 +137,23 @@ export function randomQueue(queue, random) {
   const remaining = queue.ids.slice(queue.index + 1).filter(function (id) {
     return id !== selected;
   });
+  let history = queue.ids.slice(0, queue.index + 1);
+  if (history.length > 100) {
+    const dropped = history.slice(0, history.length - 100);
+    history = history.slice(-100);
+    const present = new Set(history);
+    present.add(selected);
+    for (const id of remaining) present.add(id);
+    for (const id of dropped) {
+      if (!present.has(id)) {
+        present.add(id);
+        remaining.push(id);
+      }
+    }
+  }
   return {
-    ids: queue.ids.slice(0, queue.index + 1).concat([selected], remaining),
-    index: queue.index + 1,
+    ids: history.concat([selected], remaining),
+    index: history.length,
   };
 }
 
@@ -153,6 +167,10 @@ export function remoteAction(event) {
     )
       return { type: "seek-percent", percent: digit * 10 };
   }
+  if (event.key === "<" || (event.key === "," && event.shiftKey)) return "rate-down";
+  if (event.key === ">" || (event.key === "." && event.shiftKey)) return "rate-up";
+  if (event.key === ",") return "frame-back";
+  if (event.key === ".") return "frame-forward";
   const letters = {
     w: "volume-up",
     s: "volume-down",
@@ -160,6 +178,11 @@ export function remoteAction(event) {
     a: event.shiftKey ? "backward-minute" : "backward",
     f: event.shiftKey ? "previous" : "next",
     r: "random",
+    k: "toggle",
+    m: "mute",
+    j: "backward",
+    l: "forward",
+    i: "pip",
   };
   const letter = letters[(event.key || "").toLowerCase()];
   if (letter) return letter;
@@ -262,6 +285,7 @@ async function boot() {
   };
   const player = byId("player");
   const video = byId("video");
+  const controls = player.querySelector("footer.chrome");
   const playback = attachPlayback(video);
   const params = new URLSearchParams(location.search);
   const embedded = window.self !== window.top;
@@ -274,6 +298,7 @@ async function boot() {
   let buffer = null;
   let bufferSetup = null;
   let bufferPlan = 0;
+  let planDirty = true;
   let preparationAllowed = null;
   let readyFrame = 0;
   let queueLoad = 0;
@@ -289,14 +314,20 @@ async function boot() {
     controller: null,
     time: null,
     pointerPos: null,
+    pointerPerp: null,
     pointerId: null,
     generation: 0,
     frame: 0,
     hideTimer: 0,
     warmTimer: 0,
+    geom: null,
+    prevAxis: null,
+    dragValue: 0,
+    precision: 1,
   };
   const state = {
     queue: null,
+    uniqueCount: 0,
     scene: null,
     markers: [],
     sources: [],
@@ -307,6 +338,7 @@ async function boot() {
     generation: 0,
     phase: "loading",
     buffering: true,
+    autoplayBlocked: false,
     wantsPlay: params.get("autoplay") !== "false",
     playedAt: 0,
     counted: false,
@@ -317,15 +349,26 @@ async function boot() {
     seed: 0,
     hideTimer: 0,
     sourceTimer: 0,
+    spinnerTimer: 0,
     timelineFrame: 0,
+    timelineLoop: 0,
     pendingSeek: null,
     seekTarget: null,
     seekDelta: 0,
     seekTimer: 0,
     layout: 1,
     softwareFullscreen: false,
+    softwareRotated: false,
+    bufferedPercent: 0,
+    hoverPercent: null,
+    lastProgress: "",
+    lastBuffered: "",
+    lastHover: "",
+    lastSeekText: "",
   };
   let activity = Promise.resolve();
+  const pendingSaves = new Map();
+  let saveScheduled = false;
   const allowMultiview = supportsMultiview(navigator.userAgent);
   const isMobilePlayer = function () {
     return prefersSoftwareFullscreen({
@@ -335,18 +378,23 @@ async function boot() {
       coarsePointer: matchMedia("(pointer: coarse)").matches,
     });
   };
+  function setQueue(q) {
+    state.queue = q;
+    state.uniqueCount = q ? new Set(q.ids).size : 0;
+  }
   function isSoftwareRotated() {
+    return state.softwareRotated;
+  }
+  function syncSoftwareRotation() {
     const width = window.visualViewport?.width || window.innerWidth;
     const height = window.visualViewport?.height || window.innerHeight;
-    return shouldRotateSoftwareFullscreen({
+    const rotated = shouldRotateSoftwareFullscreen({
       embedded,
       softwareFullscreen: state.softwareFullscreen,
       width,
       height,
     });
-  }
-  function syncSoftwareRotation() {
-    const rotated = isSoftwareRotated();
+    state.softwareRotated = rotated;
     const value = rotated ? "true" : "false";
     if (player.dataset.softwareRotated !== value) {
       player.dataset.softwareRotated = value;
@@ -366,10 +414,87 @@ async function boot() {
   const reducedMotion = function () { return matchMedia("(prefers-reduced-motion: reduce)").matches; };
   const swipe = { phase: "idle", direction: 0, origin: 0, offset: 0, backdropOffset: 0, height: 0, target: null, generation: 0, timer: 0, frame: 0 };
   let pan = 0.5;
-  const seekFeedback = { side: 0, seconds: 0, until: 0, timer: 0, pulseTimer: 0 };
+  const seekFeedback = { side: 0, seconds: 0, until: 0, timer: 0, pulseTimer: 0, parity: false };
+  const pillState = { sticky: false, timer: 0 };
+  const osdState = { timer: 0 };
+  const keySeekHud = { side: 0, seconds: 0, until: 0, timer: 0 };
 
-  async function api(query, variables, keepalive, timeout) {
+  function showPill(text, sticky = false) {
+    const el = byId("gesture-feedback");
+    clearTimeout(pillState.timer);
+    pillState.timer = 0;
+    if (sticky) pillState.sticky = true;
+    else if (pillState.sticky) return;
+    el.textContent = text;
+    el.hidden = false;
+    if (!sticky) {
+      pillState.timer = setTimeout(function () {
+        pillState.timer = 0;
+        if (!pillState.sticky) el.hidden = true;
+      }, 850);
+    }
+  }
+  function hidePill(forceSticky = false) {
+    if (forceSticky) pillState.sticky = false;
+    if (pillState.sticky) return;
+    clearTimeout(pillState.timer);
+    pillState.timer = 0;
+    byId("gesture-feedback").hidden = true;
+  }
+  function showActionOsd(kind) {
+    const el = byId("action-feedback");
+    clearTimeout(osdState.timer);
+    el.dataset.kind = kind;
+    el.hidden = false;
+    osdState.timer = setTimeout(function () {
+      osdState.timer = 0;
+      el.hidden = true;
+    }, 550);
+  }
+  function showKeySeekHud(delta) {
+    const side = delta > 0 ? 1 : -1;
+    const now = performance.now();
+    keySeekHud.seconds = keySeekHud.side === side && now < keySeekHud.until
+      ? keySeekHud.seconds + Math.abs(delta)
+      : Math.abs(delta);
+    keySeekHud.side = side;
+    keySeekHud.until = now + 650;
+    const el = byId("key-seek-feedback");
+    el.dataset.side = side > 0 ? "forward" : "backward";
+    el.textContent = side > 0 ? "+ " + keySeekHud.seconds + " ›" : "‹ - " + keySeekHud.seconds;
+    el.hidden = false;
+    clearTimeout(keySeekHud.timer);
+    keySeekHud.timer = setTimeout(function () {
+      keySeekHud.timer = 0;
+      keySeekHud.side = 0;
+      keySeekHud.until = 0;
+      el.hidden = true;
+    }, 650);
+  }
+  function syncSpinner() {
+    const loading = state.phase === "loading" || player.dataset.buffering === "true";
+    if (!loading) {
+      clearTimeout(state.spinnerTimer);
+      state.spinnerTimer = 0;
+      if (player.dataset.spinner !== "false") player.dataset.spinner = "false";
+      return;
+    }
+    if (player.dataset.spinner === "true" || state.spinnerTimer) return;
+    // Delay visual spinner 300ms so fast LAN seeks and cached switches stay flicker-free.
+    state.spinnerTimer = setTimeout(function () {
+      state.spinnerTimer = 0;
+      if (state.phase === "loading" || player.dataset.buffering === "true")
+        player.dataset.spinner = "true";
+    }, 300);
+  }
+
+  async function api(query, variables, keepalive, timeout, externalSignal) {
     const controller = new AbortController();
+    const onExternalAbort = () => controller.abort();
+    if (externalSignal) {
+      if (externalSignal.aborted) controller.abort();
+      else externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
     const timer = setTimeout(function () {
       controller.abort();
     }, timeout || 15000);
@@ -402,6 +527,7 @@ async function boot() {
       return body.data;
     } finally {
       clearTimeout(timer);
+      externalSignal?.removeEventListener("abort", onExternalAbort);
     }
   }
 
@@ -420,14 +546,19 @@ async function boot() {
     console.info("Stash TV", event, Object.fromEntries(values));
   }
 
-  function phase(value, message) {
+  function phase(value, message, keepAutoplayBlocked = false) {
     if (value === "error") resetSwipe();
+    if (!keepAutoplayBlocked) state.autoplayBlocked = false;
     state.phase = value;
     player.dataset.phase = value;
+    player.dataset.autoplayBlocked = String(state.autoplayBlocked);
+    byId("play-prompt").hidden = !state.autoplayBlocked;
     byId("quality-controls").hidden = value !== "error" || embedded;
-    byId("status").hidden = !["error", "delete-unknown", "empty"].includes(value);
+    byId("status").hidden = !state.autoplayBlocked && !["error", "delete-unknown", "empty"].includes(value);
     if (message) byId("status").textContent = message;
-    const label = value === "error" ? "Retry" : value === "playing" ? "Pause" : "Play";
+    const label = value === "error"
+      ? "Retry"
+      : (value === "playing" || (value === "loading" && state.wantsPlay)) ? "Pause" : "Play";
     byId("toggle").setAttribute("aria-label", label);
     byId("toggle").title = label;
     byId("surface").setAttribute("aria-label", label + " video");
@@ -439,11 +570,13 @@ async function boot() {
     if (blocked) multiview?.setPlaying(false);
     player.setAttribute("aria-busy", String(value === "deleting"));
     setBuffering(value === "loading" || (value === "paused" && video.seeking));
+    syncSpinner();
+    ensureTimelineLoop();
   }
 
   function syncQueueControls() {
     const blocked = ["deleting", "delete-unknown", "empty"].includes(state.phase);
-    const available = new Set(state.queue?.ids).size;
+    const available = state.uniqueCount;
     byId("random").disabled = blocked || !state.queue;
     byId("layout-two").disabled = blocked || available < 2 || !allowMultiview;
     byId("layout-four").disabled = blocked || available < 4 || !allowMultiview;
@@ -465,21 +598,34 @@ async function boot() {
       player.dataset.buffering = String(busy);
       byId("toggle").setAttribute("aria-busy", String(busy));
     }
+    syncSpinner();
     if (canWarmNeighbours()) {
-      if (wasBusy || preparationAllowed === null) queueMicrotask(warmNeighbours);
+      if (wasBusy || preparationAllowed === null || planDirty) queueMicrotask(warmNeighbours);
       else if (changed) updatePreparation();
     } else pauseNeighbours();
     if (changed && (busy || !player.classList.contains("idle"))) showControls();
+    ensureTimelineLoop();
+  }
+
+  function hasKeyboardControlFocus() {
+    const active = document.activeElement;
+    if (!active || !controls.contains(active)) return false;
+    return active.tagName === "INPUT" || active.tagName === "SELECT" || !!active.matches?.(":focus-visible");
   }
 
   function showControls() {
     player.classList.remove("idle");
     clearTimeout(state.hideTimer);
     scheduleTimeline();
-    if (state.phase === "playing" && player.dataset.buffering === "false" && scrub.pointerId === null && scrub.time === null && byId("volume-panel").hidden && byId("more-panel").hidden && byId("grid-seek-panel").hidden)
+    ensureTimelineLoop();
+    if (state.phase === "playing" && player.dataset.buffering === "false" && scrub.pointerId === null &&
+        scrub.time === null && byId("volume-panel").hidden && byId("more-panel").hidden &&
+        byId("grid-seek-panel").hidden && !hasKeyboardControlFocus())
       state.hideTimer = setTimeout(function () {
+        if (hasKeyboardControlFocus()) return;
         player.classList.add("idle");
-        focusSurface();
+        stopTimelineLoop();
+        if (!controls.contains(document.activeElement)) focusSurface();
       }, 3000);
   }
 
@@ -547,6 +693,7 @@ async function boot() {
     button.setAttribute("aria-pressed", String(active));
     button.title = label;
     mark("fullscreen");
+    scrub.geom = null;
     positionMarkers();
     renderPreview();
     multiview?.refreshLayout?.();
@@ -597,6 +744,61 @@ async function boot() {
     return Math.max(0, (Number(video.currentTime) || 0) + state.offset);
   }
 
+  function verifiedResume() {
+    if (video.ended) return 0;
+    if (!video.seeking && video.readyState >= 2) return currentTime();
+    if (state.resume) return state.resume;
+    if (state.pendingSeek !== null) return state.pendingSeek;
+    if (state.scene && positions.has(state.scene.id)) return positions.get(state.scene.id);
+    return Number(state.scene?.resume_time) || 0;
+  }
+
+  let inFlightSave = null;
+
+  function sendActivity(variables, generation, keepalive, signal) {
+    const warning = "Resume position could not be saved.";
+    return api(
+      "mutation TVActivity($id:ID!,$resume:Float!,$duration:Float!){sceneSaveActivity(id:$id,resume_time:$resume,playDuration:$duration)}",
+      variables,
+      keepalive,
+      45000,
+      signal,
+    )
+      .then(function (data) {
+        if (!data.sceneSaveActivity) throw new Error("Stash did not save playback activity.");
+        if (generation === state.generation && byId("notice").textContent === warning)
+          byId("notice").textContent = "";
+      })
+      .catch(function (error) {
+        if (signal?.aborted || error.name === "AbortError") return;
+        console.warn("Stash TV activity save failed", variables.id, error.message);
+        if (generation === state.generation) byId("notice").textContent = warning;
+      });
+  }
+
+  function drainSaves() {
+    if (saveScheduled || !pendingSaves.size) return;
+    saveScheduled = true;
+    activity = activity.catch(function () {}).then(async function () {
+      try {
+        while (pendingSaves.size) {
+          const [id, entry] = pendingSaves.entries().next().value;
+          pendingSaves.delete(id);
+          const controller = new AbortController();
+          inFlightSave = { id: entry.id, duration: entry.duration, controller };
+          try {
+            await sendActivity({ id: entry.id, resume: entry.resume, duration: entry.duration }, entry.generation, false, controller.signal);
+          } finally {
+            if (inFlightSave?.controller === controller) inFlightSave = null;
+          }
+        }
+      } finally {
+        saveScheduled = false;
+        if (pendingSaves.size) drainSaves();
+      }
+    });
+  }
+
   function saveProgress(keepalive) {
     if (state.scene && !state.fromBeginning && !video.seeking && video.readyState >= 2) {
       const position = video.ended ? 0 : currentTime();
@@ -605,43 +807,37 @@ async function boot() {
     }
     if (!state.scene || !state.counted) return;
     const generation = state.generation;
-    const warning = "Resume position could not be saved.";
     const now = performance.now();
     const duration = state.playedAt ? Math.max(0, (now - state.playedAt) / 1000) : 0;
     state.playedAt = video.paused ? 0 : now;
-    const variables = {
-      id: state.scene.id,
-      resume: video.ended ? 0 : currentTime(),
-      duration: duration,
+    const id = state.scene.id;
+    const resume = verifiedResume();
+    state.scene.resume_time = resume;
+    const prior = pendingSaves.get(id);
+    const merged = {
+      id,
+      resume,
+      duration: (prior ? prior.duration : 0) + duration,
+      generation,
     };
-    state.scene.resume_time = variables.resume;
-    activity = activity
-      .catch(function () {})
-      .then(function () {
-        return api(
-          "mutation TVActivity($id:ID!,$resume:Float!,$duration:Float!){sceneSaveActivity(id:$id,resume_time:$resume,playDuration:$duration)}",
-          variables,
-          keepalive,
-          45000,
-        );
-      })
-      .then(function (data) {
-        if (!data.sceneSaveActivity) throw new Error("Stash did not save playback activity.");
-        if (generation === state.generation && byId("notice").textContent === warning)
-          byId("notice").textContent = "";
-      })
-      .catch(function (error) {
-        console.warn("Stash TV activity save failed", variables.id, error.message);
-        if (generation === state.generation) byId("notice").textContent = warning;
-      });
+    if (keepalive) {
+      pendingSaves.delete(id);
+      // Abort any older in-flight save for the same scene so it cannot finish late and overwrite the newer position.
+      if (inFlightSave && inFlightSave.id === id) {
+        merged.duration += inFlightSave.duration;
+        inFlightSave.controller.abort();
+        inFlightSave = null;
+      }
+      void sendActivity({ id: merged.id, resume: merged.resume, duration: merged.duration }, generation, true);
+      return;
+    }
+    pendingSaves.set(id, merged);
+    drainSaves();
   }
 
-  function paintSeek() {
-    const seek = byId("seek");
-    const max = Number(seek.max) || 1;
-    const percent = Math.max(0, Math.min(100, (Number(seek.value) / max) * 100));
-    seek.style.setProperty("--progress", percent + "%");
+  function updateBuffered() {
     let buffered = 0;
+    const max = Number(byId("seek").max) || 1;
     if (state.layout === 1 && video.readyState >= 1) {
       const now = Math.max(0, Number(video.currentTime) || 0);
       const ranges = video.buffered;
@@ -650,7 +846,37 @@ async function boot() {
           buffered = Math.max(buffered, Math.min(100, ((ranges.end(i) + state.offset) / max) * 100));
       }
     }
-    seek.style.setProperty("--buffered", Math.max(percent, buffered) + "%");
+    state.bufferedPercent = buffered;
+    if (!player.classList.contains("idle")) paintSeek();
+  }
+
+  function paintSeek() {
+    const seek = byId("seek");
+    const max = Number(seek.max) || 1;
+    const seconds = Number(seek.value);
+    const percent = Math.max(0, Math.min(100, (seconds / max) * 100));
+    const progress = percent + "%";
+    if (state.lastProgress !== progress) {
+      state.lastProgress = progress;
+      seek.style.setProperty("--progress", progress);
+    }
+    const buffered = Math.max(percent, state.bufferedPercent) + "%";
+    if (state.lastBuffered !== buffered) {
+      state.lastBuffered = buffered;
+      seek.style.setProperty("--buffered", buffered);
+    }
+    const hover = (state.hoverPercent !== null ? Math.max(percent, state.hoverPercent) : percent) + "%";
+    if (state.lastHover !== hover) {
+      state.lastHover = hover;
+      seek.style.setProperty("--hover", hover);
+    }
+    const valueText = state.layout > 1
+      ? Math.round(percent) + "%"
+      : timeLabel(seconds) + " / " + timeLabel(max);
+    if (state.lastSeekText !== valueText) {
+      state.lastSeekText = valueText;
+      seek.setAttribute("aria-valuetext", valueText);
+    }
   }
 
   function positionMarkers() {
@@ -710,19 +936,40 @@ async function boot() {
     });
   }
 
-  let timelineTime = playback.currentTime;
-  playback.subscribe(function () {
-    if (timelineTime === playback.currentTime) return;
-    timelineTime = playback.currentTime;
-    if (state.phase === "playing" && !state.buffering && scrub.pointerId === null &&
-        state.seekTarget === null && !player.classList.contains("idle")) updateTimeline();
-  });
+  function stopTimelineLoop() {
+    if (!state.timelineLoop) return;
+    cancelAnimationFrame(state.timelineLoop);
+    state.timelineLoop = 0;
+  }
+
+  function tickTimeline() {
+    state.timelineLoop = 0;
+    if (state.phase !== "playing" || state.buffering || player.classList.contains("idle") ||
+        document.hidden || scrub.pointerId !== null || state.seekTarget !== null) return;
+    updateTimeline();
+    state.timelineLoop = requestAnimationFrame(tickTimeline);
+  }
+
+  function ensureTimelineLoop() {
+    if (state.phase === "playing" && !state.buffering && !player.classList.contains("idle") &&
+        !document.hidden && scrub.pointerId === null && state.seekTarget === null) {
+      if (!state.timelineLoop) state.timelineLoop = requestAnimationFrame(tickTimeline);
+    } else stopTimelineLoop();
+  }
 
   function hidePreview() {
     clearTimeout(scrub.hideTimer);
     scrub.pointerPos = null;
+    scrub.pointerPerp = null;
     scrub.time = null;
     scrub.exactTime = null;
+    scrub.geom = null;
+    scrub.precision = 1;
+    if (state.hoverPercent !== null) {
+      state.hoverPercent = null;
+      paintSeek();
+    }
+    byId("preview-precision").hidden = true;
     byId("preview-exact").hidden = true;
     byId("seek-preview").hidden = true;
     showControls();
@@ -817,13 +1064,43 @@ async function boot() {
     }, 300);
   }
 
+  function measureScrub() {
+    if (scrub.geom) return scrub.geom;
+    const range = byId("seek");
+    const timeline = range.parentElement;
+    const rangeRect = range.getBoundingClientRect();
+    const timelineRect = timeline.getBoundingClientRect();
+    const rotated = isSoftwareRotated();
+    const spaceAbove = rotated
+      ? player.getBoundingClientRect().right - timelineRect.right
+      : timelineRect.top;
+    scrub.geom = {
+      rotated,
+      left: rangeRect.left,
+      top: rangeRect.top,
+      width: rangeRect.width,
+      height: rangeRect.height,
+      centerX: rangeRect.left + rangeRect.width / 2,
+      centerY: rangeRect.top + rangeRect.height / 2,
+      rangeOffsetLeft: range.offsetLeft,
+      rangeWidth: range.clientWidth,
+      timelineWidth: timeline.clientWidth,
+      playerWidth: player.clientWidth,
+      playerHeight: player.clientHeight,
+      spaceAbove,
+    };
+    return scrub.geom;
+  }
+
   function renderPreview() {
     if (scrub.frame) return;
     scrub.frame = requestAnimationFrame(function () {
       if (scrub.pointerPos !== null) {
         const pointerPos = scrub.pointerPos;
+        const pointerPerp = scrub.pointerPerp;
         scrub.pointerPos = null;
-        updateScrub(pointerPos, scrub.pointerId !== null);
+        scrub.pointerPerp = null;
+        updateScrub(pointerPos, scrub.pointerId !== null, pointerPerp);
       }
       scrub.frame = 0;
       const box = byId("seek-preview");
@@ -836,17 +1113,14 @@ async function boot() {
       const frameWidth = exact ? canvas.width : hasFrame ? cue.width : 280;
       const frameHeight = exact ? canvas.height : hasFrame ? cue.height : 158;
       const range = byId("seek");
-      const timeline = range.parentElement;
-      const timelineWidth = timeline.clientWidth;
+      const geom = measureScrub();
+      const timelineWidth = geom.timelineWidth;
       const desiredWidth = hasFrame || labels.length
-        ? Math.max(220, Math.min(560, 152 + player.clientWidth * 0.1))
-        : Math.max(88, Math.min(180, 64 + player.clientWidth * 0.03));
-      const spaceAbove = isSoftwareRotated()
-        ? player.getBoundingClientRect().right - timeline.getBoundingClientRect().right
-        : timeline.getBoundingClientRect().top;
+        ? Math.max(220, Math.min(560, 152 + geom.playerWidth * 0.1))
+        : Math.max(88, Math.min(180, 64 + geom.playerWidth * 0.03));
       const maxHeight = Math.min(
-        Math.max(150, Math.min(320, 110 + player.clientHeight * 0.1)),
-        Math.max(1, spaceAbove - 56),
+        Math.max(150, Math.min(320, 110 + geom.playerHeight * 0.1)),
+        Math.max(1, geom.spaceAbove - 56),
       );
       const width = Math.min(
         desiredWidth,
@@ -855,13 +1129,20 @@ async function boot() {
       );
       const scale = width / frameWidth;
       const center =
-        range.offsetLeft + 6 + ((range.clientWidth - 12) * scrub.time) / Number(range.max);
+        geom.rangeOffsetLeft + 6 + ((geom.rangeWidth - 12) * scrub.time) / Number(range.max);
       const label = byId("preview-marker");
       const markerText = labels.join(" · ");
       if (label.textContent !== markerText) label.textContent = markerText;
       label.hidden = !labels.length;
+      const precision = byId("preview-precision");
+      if (scrub.pointerId !== null && scrub.precision < 1) {
+        const pText = scrub.precision + "×";
+        if (precision.textContent !== pText) precision.textContent = pText;
+        precision.hidden = false;
+      } else precision.hidden = true;
       byId("preview-frame").hidden = !hasFrame;
       box.dataset.frame = String(hasFrame);
+      box.dataset.approximate = String(hasFrame && !exact);
       box.style.width = width + "px";
       box.style.transform =
         "translate3d(" +
@@ -876,9 +1157,8 @@ async function boot() {
         image.style.width = scrub.image.naturalWidth * scale + "px";
         image.style.transform = "translate3d(" + -cue.x * scale + "px," + -cue.y * scale + "px,0)";
       }
-      byId("preview-time").textContent = exact || !hasFrame
-        ? timeLabel(scrub.time)
-        : "≈ " + timeLabel(cue.start);
+      const timeText = timeLabel(scrub.time);
+      if (byId("preview-time").textContent !== timeText) byId("preview-time").textContent = timeText;
       box.hidden = false;
     });
   }
@@ -989,9 +1269,11 @@ async function boot() {
   }
 
   function getStill(id) {
+    const still = stills.get(id);
+    if (!still) return Promise.resolve(null);
     return getScene(id).then(function (scene) {
-      const still = stills.get(id);
-      return still && still.seconds === checkpoint(scene) ? still.promise : null;
+      const current = stills.get(id);
+      return current && current.seconds === checkpoint(scene) ? current.promise : null;
     }).catch(function () { return null; });
   }
 
@@ -1024,9 +1306,13 @@ async function boot() {
       ["ready", "playing", "paused"].includes(state.phase);
   }
 
+  function activeVideos() {
+    return state.layout === 1 ? [video] : [...byId("views").querySelectorAll("video")];
+  }
+
   function syncActiveStreams() {
     if (!buffer) return;
-    const urls = [...byId("views").querySelectorAll("video")]
+    const urls = activeVideos()
       .map(tile => tile.getAttribute("src") ? (tile.currentSrc || tile.src) : "")
       .filter(Boolean);
     buffer.keepActive(urls);
@@ -1034,17 +1320,16 @@ async function boot() {
 
   function pauseNeighbours() {
     ++bufferPlan;
+    planDirty = true;
     preparationAllowed = null;
     buffer?.pause(true);
   }
 
-  function updatePreparation() {
-    if (!buffer || preparationAllowed === null || !canWarmNeighbours()) return;
-    // Wait for a reserve before competing for bandwidth, then stop before a tile runs dry.
+  function hasPlaybackReserve(allowLow) {
     const low = state.layout > 1 ? 6 : 4;
     const high = state.layout > 1 ? 10 : 8;
-    const seconds = preparationAllowed ? low : high;
-    const allowed = [...byId("views").querySelectorAll("video")].every(function (tile) {
+    const seconds = allowLow ? low : high;
+    return activeVideos().every(function (tile) {
       if (tile.paused || tile.ended) return true;
       const time = tile.currentTime;
       const target = Math.min(tile.duration || Infinity, time + seconds * tile.playbackRate);
@@ -1054,7 +1339,17 @@ async function boot() {
       }
       return false;
     });
-    if (allowed === preparationAllowed) return;
+  }
+
+  function updatePreparation() {
+    if (!canWarmNeighbours()) return;
+    const allowed = hasPlaybackReserve(Boolean(preparationAllowed));
+    if (allowed && planDirty) {
+      preparationAllowed = true;
+      queueMicrotask(warmNeighbours);
+      return;
+    }
+    if (!buffer || preparationAllowed === null || allowed === preparationAllowed) return;
     preparationAllowed = allowed;
     buffer.pause(!allowed);
   }
@@ -1065,6 +1360,12 @@ async function boot() {
     const generation = state.generation;
     const queue = state.queue;
     if (!queue) return;
+    if (!hasPlaybackReserve(Boolean(preparationAllowed))) {
+      planDirty = true;
+      preparationAllowed = false;
+      buffer?.pause(true);
+      return;
+    }
     const neighbours = state.layout > 1 ? multiview?.neighbours() || [] : [1, 2, -1, 0].flatMap(direction => {
       const index = queue.index + direction;
       return index < 0 || index >= queue.ids.length ? [] : [{ id: queue.ids[index], current: direction === 0 }];
@@ -1074,27 +1375,74 @@ async function boot() {
       ? (isMobilePlayer() ? 12 * 1024 * 1024 : 24 * 1024 * 1024)
       : (isMobilePlayer() ? 8 * 1024 * 1024 : 12 * 1024 * 1024);
     const startupSeconds = state.layout === 1 ? 6 : 3;
-    const items = (await Promise.all(neighbours.map(async neighbour => {
+    const items = [];
+    // Fetch speculative neighbour metadata serially and abort immediately if foreground
+    // playback loads, seeks, or drops below its buffer reserve.
+    for (const neighbour of neighbours) {
+      if (generation !== state.generation || plan !== bufferPlan || !canWarmNeighbours() || !hasPlaybackReserve(true)) {
+        planDirty = true;
+        return;
+      }
       try {
         const scene = await getScene(neighbour.id);
+        if (generation !== state.generation || plan !== bufferPlan || !canWarmNeighbours()) {
+          planDirty = true;
+          return;
+        }
         const file = scene.files[0];
         const source = scene.sources[0];
-        if (!file || file.format !== "mp4" || !source || source.offset) return null;
-        return { id: scene.id, url: source.url, size: Number(file.size), seconds: checkpoint(scene),
-          signature: [file.id, file.size, file.mod_time].join(":"), current: neighbour.current,
-          decodeFrame, startupBytes, startupSeconds };
-      } catch { return null; }
-    }))).filter(Boolean);
+        if (!file || file.format !== "mp4" || !source || source.offset) continue;
+        const seconds = checkpoint(scene);
+        const still = stills.get(scene.id);
+        items.push({
+          id: scene.id,
+          url: source.url,
+          size: Number(file.size),
+          seconds,
+          signature: [file.id, file.size, file.mod_time].join(":"),
+          current: neighbour.current,
+          decodeFrame,
+          hasStill: !!(still && still.seconds === seconds),
+          startupBytes,
+          startupSeconds,
+        });
+      } catch {}
+    }
     if (generation !== state.generation || plan !== bufferPlan || !canWarmNeighbours()) return;
     const service = buffer || (items.some(item => !item.current) ? await ensureBuffer() : null);
     if (!service || generation !== state.generation || plan !== bufferPlan || !canWarmNeighbours()) return;
+    planDirty = false;
     service.update(items);
-    preparationAllowed ??= false;
-    updatePreparation();
+    const allowed = hasPlaybackReserve(Boolean(preparationAllowed));
+    preparationAllowed = allowed;
+    service.pause(!allowed);
+  }
+
+  function clearSourceTimer() {
+    if (state.sourceTimer) clearTimeout(state.sourceTimer);
+    state.sourceTimer = 0;
+  }
+
+  function armSourceTimer() {
+    if (state.sourceTimer) return;
+    const generation = state.generation;
+    state.sourceTimer = setTimeout(function () {
+      state.sourceTimer = 0;
+      if (generation === state.generation &&
+          (state.phase === "loading" || (state.buffering && (state.wantsPlay || video.seeking)))) {
+        phase("error", embedded ? "Original video is taking too long. Retry playback." :
+          "Video is taking too long. Choose another quality or retry.");
+        showControls();
+      }
+    }, 20000);
   }
 
   function play() {
     state.wantsPlay = true;
+    state.autoplayBlocked = false;
+    player.dataset.autoplayBlocked = "false";
+    byId("play-prompt").hidden = true;
+    if (state.scene && (state.phase === "loading" || state.resume || video.seeking)) armSourceTimer();
     if (!state.scene || !state.sourceURL || state.resume || scrub.pointerId !== null || !video.paused)
       return;
     const generation = state.generation;
@@ -1104,8 +1452,9 @@ async function boot() {
       if (generation !== state.generation || error.name === "AbortError") return;
       if (error.name === "NotAllowedError") {
         state.wantsPlay = false;
+        state.autoplayBlocked = true;
         presentFrame();
-        phase("ready", "Press Play to start.");
+        phase("ready", "Press Play to start.", true);
         showControls();
       }
     });
@@ -1114,9 +1463,11 @@ async function boot() {
   function setSource(index, seconds) {
     scrub.exactTime = null;
     state.pendingSeek = null;
+    state.bufferedPercent = 0;
     if (readyFrame) video.cancelVideoFrameCallback(readyFrame);
     readyFrame = 0;
-    clearTimeout(state.sourceTimer);
+    clearSourceTimer();
+    const desiredRate = video.playbackRate;
     state.sourceIndex = index;
     const source = state.sources[index];
     if (source.offset) {
@@ -1134,15 +1485,9 @@ async function boot() {
     playback.pause();
     video.src = state.sourceURL;
     video.load();
+    if (desiredRate !== 1) playback.setPlaybackRate(desiredRate);
     watchFrame();
-    const generation = state.generation;
-    state.sourceTimer = setTimeout(function () {
-      if (generation === state.generation && state.phase === "loading") {
-        phase("error", embedded ? "Original video is taking too long. Retry playback." :
-          "Video is taking too long. Choose another quality or retry.");
-        showControls();
-      }
-    }, 20000);
+    armSourceTimer();
   }
 
   async function loadScene(transition, id = state.queue?.ids[state.queue.index]) {
@@ -1164,11 +1509,12 @@ async function boot() {
     }
     const generation = ++state.generation;
     state.pendingSeek = null;
+    state.bufferedPercent = 0;
     if (readyFrame) video.cancelVideoFrameCallback(readyFrame);
     readyFrame = 0;
     resetPreview();
     state.startedAt = performance.now();
-    clearTimeout(state.sourceTimer);
+    clearSourceTimer();
     playback.pause();
     state.scene = null;
     state.markers = [];
@@ -1192,7 +1538,7 @@ async function boot() {
         byId("grid-cover").hidden = false;
       }
     });
-    const available = new Set(state.queue?.ids).size;
+    const available = state.uniqueCount;
     if (available && state.layout > available) setLayout(available >= 2 ? 2 : 1);
     multiview?.primaryChanged(id);
     byId("notice").textContent = "";
@@ -1235,6 +1581,7 @@ async function boot() {
   async function loadQueue(requestedId) {
     const load = ++queueLoad;
     let started = false;
+    let startedId = null;
     try {
       const values = new Uint32Array(1);
       crypto.getRandomValues(values);
@@ -1250,38 +1597,55 @@ async function boot() {
       stills.clear();
       const layout = Number(params.get("layout"));
       const wantsGrid = layout === 2 || layout === 4;
+      const initialLayoutToken = layoutToken;
       const queue = api(
         "query TVQueue($filter:FindFilterType!){findScenes(filter:$filter){scenes{id}}" + settingsFields + "}",
         { filter: { sort: "random_" + state.seed, direction: "DESC", per_page: -1 } },
       );
       let result;
-      // Explicit scene links can decode the first frame while the library order loads.
+      // Explicit scene links (single or grid) and bare landings decode the first frame
+      // immediately while the full library order hydrates in the background.
       if (/^[1-9][0-9]*$/.test(requestedId)) {
-        if (wantsGrid) getScene(requestedId).catch(() => {});
-        else {
-          const first = getScene(requestedId, true).then(scene => ({ scene }), () => ({ scene: null }));
-          const startup = await Promise.race([first, queue.then(result => ({ result }), () => first)]);
-          if (load !== queueLoad) return;
-          result = startup.result;
-          if (startup.scene?.settings) {
-            applySettings(startup.scene.settings);
-            started = true;
-            await loadScene(undefined, requestedId);
-          }
+        const first = getScene(requestedId, true).then(scene => ({ scene }), () => ({ scene: null }));
+        const startup = await Promise.race([first, queue.then(result => ({ result }), () => first)]);
+        if (load !== queueLoad) return;
+        result = startup.result;
+        if (startup.scene?.settings) {
+          applySettings(startup.scene.settings);
+          started = true;
+          startedId = requestedId;
+          await loadScene(undefined, requestedId);
+        }
+      } else {
+        const firstPage = api(
+          "query TVFirst($filter:FindFilterType!){findScenes(filter:$filter){scenes{id}}" + settingsFields + "}",
+          { filter: { sort: "random_" + state.seed, direction: "DESC", per_page: 1 } },
+        ).then(data => ({ firstPage: data }), () => ({ firstPage: null }));
+        const startup = await Promise.race([firstPage, queue.then(result => ({ result }), () => firstPage)]);
+        if (load !== queueLoad) return;
+        result = startup.result;
+        const firstId = startup.firstPage?.findScenes?.scenes?.[0]?.id;
+        if (startup.firstPage?.configuration && firstId && /^[1-9][0-9]*$/.test(String(firstId))) {
+          applySettings(startup.firstPage.configuration);
+          started = true;
+          startedId = String(firstId);
+          await loadScene(undefined, startedId);
         }
       }
       result ||= await queue;
       if (load !== queueLoad) return;
-      state.queue = makeQueue(result.findScenes.scenes, requestedId);
+      setQueue(makeQueue(result.findScenes.scenes, startedId || requestedId));
       applySettings(result.configuration);
-      if (started && state.queue.ids[state.queue.index] === requestedId) {
+      if (started && state.queue.ids[state.queue.index] === startedId) {
         syncQueueControls();
-        if (video.ended && state.wantsPlay) navigate(1);
+        if (wantsGrid && layoutToken === initialLayoutToken) {
+          setLayout(layout);
+        } else if (video.ended && state.wantsPlay) navigate(1);
         else warmNeighbours();
         return;
       }
       await loadScene();
-      if (wantsGrid) setLayout(layout);
+      if (wantsGrid && layoutToken === initialLayoutToken) setLayout(layout);
     } catch (error) {
       if (load !== queueLoad) return;
       if (started) byId("notice").textContent = "Queue could not load. Reload Stash TV to browse other videos.";
@@ -1302,7 +1666,7 @@ async function boot() {
       return;
     }
     if (transition) commitSwipe(direction, queue.ids[queue.index]);
-    state.queue = queue;
+    setQueue(queue);
     state.wantsPlay = true;
     loadScene(transition);
   }
@@ -1312,7 +1676,7 @@ async function boot() {
     if (state.layout > 1 && multiview) { resetSwipe(); multiview.random(); showControls(); return; }
     const queue = randomQueue(state.queue, Math.random());
     if (!queue) return;
-    state.queue = queue;
+    setQueue(queue);
     state.wantsPlay = true;
     loadScene();
     focusSurface();
@@ -1332,19 +1696,29 @@ async function boot() {
       if (state.queue) loadScene();
       else if (state.scene) loadScene(undefined, state.scene.id);
       else loadQueue(params.get("scene"));
-    } else if (video.paused && !(state.layout > 1 && state.wantsPlay)) {
+    } else if (video.paused && !(state.phase === "loading" && state.wantsPlay)) {
       play();
     } else {
       state.wantsPlay = false;
+      clearSourceTimer();
       multiview?.setPlaying(false);
       playback.pause();
+      if (state.phase === "loading") {
+        presentFrame();
+        if (video.readyState >= 2 && !video.seeking && !state.resume) phase("ready");
+        else {
+          byId("toggle").setAttribute("aria-label", "Play");
+          byId("toggle").title = "Play";
+          byId("surface").setAttribute("aria-label", "Play video");
+        }
+      }
     }
     focusSurface();
     showControls();
   }
 
   async function setLayout(count) {
-    if (![1, 2, 4].includes(count) || !state.queue || count > new Set(state.queue.ids).size) return;
+    if (![1, 2, 4].includes(count) || !state.queue || count > state.uniqueCount) return;
     const token = ++layoutToken;
     if (count > 1 && !allowMultiview) {
       params.delete("layout");
@@ -1358,6 +1732,7 @@ async function boot() {
     closeMore();
     closeVolume();
     closeGridSeek();
+    scrub.geom = null;
     state.layout = count;
     for (const store of [cache, stills]) while (store.size > 4 * count) store.delete(store.keys().next().value);
     if (count === 1) clearGridCover();
@@ -1392,22 +1767,24 @@ async function boot() {
           primaryController: {
             node: byId("primary-view"), video, playback,
             position: currentTime,
-            duration: () => Number(state.scene?.files[0]?.duration) || 0,
+            offset: () => state.offset,
+            duration: effectiveDuration,
+            wantsPlay: () => state.wantsPlay && state.phase !== "error",
             seek: seconds => seek(seconds, false, false),
             setPlaying(value) {
               state.wantsPlay = value;
               if (value && state.phase === "error") loadScene();
               else if (value) play();
-              else playback.pause();
+              else { clearSourceTimer(); playback.pause(); }
             },
           },
           openPrimary(id) {
-            state.queue = { ...state.queue, index: state.queue.ids.indexOf(id) };
+            setQueue({ ...state.queue, index: state.queue.ids.indexOf(id) });
             state.wantsPlay = true;
             loadScene();
           },
           changed: () => { syncActiveStreams(); setBuffering(state.buffering); },
-          neighboursChanged: warmNeighbours,
+          neighboursChanged: () => { planDirty = true; warmNeighbours(); },
           ids: () => state.queue.ids,
           primary: () => state.queue.ids[state.queue.index],
           getScene, checkpoint, sourceAt, truncatedWebmFallback,
@@ -1422,13 +1799,20 @@ async function boot() {
           save: (scene, resume, duration, keepalive) => {
             if (!state.fromBeginning) positions.set(scene.id, resume);
             scene.resume_time = resume;
-            const write = () => api(
-              "mutation TVActivity($id:ID!,$resume:Float!,$duration:Float!){sceneSaveActivity(id:$id,resume_time:$resume,playDuration:$duration)}",
-              { id: scene.id, resume, duration }, keepalive, 45000);
-            activity = (keepalive ? Promise.all([activity.catch(() => {}), write()]) :
-              activity.catch(() => {}).then(write)).catch(() => {
-                byId("notice").textContent = "Resume position could not be saved.";
-              });
+            const prior = pendingSaves.get(scene.id);
+            const merged = { id: scene.id, resume, duration: (prior ? prior.duration : 0) + duration, generation: state.generation };
+            if (keepalive) {
+              pendingSaves.delete(scene.id);
+              if (inFlightSave && inFlightSave.id === scene.id) {
+                merged.duration += inFlightSave.duration;
+                inFlightSave.controller.abort();
+                inFlightSave = null;
+              }
+              void sendActivity({ id: merged.id, resume: merged.resume, duration: merged.duration }, state.generation, true);
+              return;
+            }
+            pendingSaves.set(scene.id, merged);
+            drainSaves();
           },
         });
       }).catch(() => {
@@ -1447,17 +1831,23 @@ async function boot() {
     warmPreview();
   }
 
+  function effectiveDuration() {
+    if (!state.scene || !state.sources.length) return 0;
+    const source = state.sources[state.sourceIndex];
+    const fileDuration = Number((state.scene.files[0] || {}).duration) || 0;
+    const mediaDuration = source && !source.offset && Number.isFinite(video.duration) && video.duration > 0
+      ? video.duration : 0;
+    return fileDuration && mediaDuration ? Math.min(fileDuration, mediaDuration) : (fileDuration || mediaDuration);
+  }
+
   function seek(seconds, preview, broadcast = true) {
     clearTimeout(state.seekTimer);
     state.seekTarget = null;
     state.seekDelta = 0;
-    if (byId("seek").disabled || !state.scene || !state.sources.length) return;
+    if (byId("seek").disabled || !state.scene || !state.sources.length) return null;
     const source = state.sources[state.sourceIndex];
     const fileDuration = Number((state.scene.files[0] || {}).duration) || 0;
-    const mediaDuration = !source.offset && Number.isFinite(video.duration) && video.duration > 0
-      ? video.duration : 0;
-    const duration = fileDuration && mediaDuration
-      ? Math.min(fileDuration, mediaDuration) : (fileDuration || mediaDuration);
+    const duration = effectiveDuration();
     const target = Math.max(0, Math.min(seconds, duration));
     if (broadcast && state.layout > 1) multiview?.seekFraction(fileDuration ? target / fileDuration : 0);
     const relative = target - state.offset;
@@ -1470,6 +1860,11 @@ async function boot() {
       state.pendingSeek = null;
       saveProgress();
       setSource(state.sourceIndex, target);
+    } else if (video.readyState < 1) {
+      // Preserve cold seek intent until metadata arrives so older resume checkpoints cannot overwrite it.
+      state.pendingSeek = null;
+      state.resume = target;
+      setBuffering(true);
     } else if (Math.abs(video.currentTime - relative) > 0.02) {
       const generation = state.generation;
       state.pendingSeek = target;
@@ -1489,6 +1884,7 @@ async function boot() {
     byId("elapsed").textContent = timelineLabel(target);
     paintSeek();
     showControls();
+    return target;
   }
 
   function queueSeek(delta, preview, repeat = false) {
@@ -1520,7 +1916,7 @@ async function boot() {
     ++state.generation;
     state.pendingSeek = null;
     resetPreview();
-    clearTimeout(state.sourceTimer);
+    clearSourceTimer();
     state.scene = null;
     state.markers = [];
     renderMarkers();
@@ -1541,6 +1937,7 @@ async function boot() {
     buffer?.update([]);
     let submitted = false;
     try {
+      drainSaves();
       await activity;
       const config = await api("query TVDeleteSettings{configuration{general{deleteTrashPath}}}");
       if (config.configuration.general.deleteTrashPath !== "")
@@ -1572,7 +1969,7 @@ async function boot() {
         return;
       }
     }
-    state.queue = removeCurrentScene(queue);
+    setQueue(removeCurrentScene(queue));
     positions.delete(id);
     if (state.queue) {
       state.wantsPlay = true;
@@ -1835,9 +2232,10 @@ async function boot() {
     }
     ripple.style.opacity = "0.18";
     ripple.style.transform = "scale(1.04)";
-    feedback.classList.remove("nudge");
-    void feedback.offsetWidth;
-    feedback.classList.add("nudge");
+    // Alternate classes with identical keyframes to restart animation without forced reflow.
+    seekFeedback.parity = !seekFeedback.parity;
+    feedback.classList.remove(seekFeedback.parity ? "nudge-b" : "nudge-a");
+    feedback.classList.add(seekFeedback.parity ? "nudge-a" : "nudge-b");
     clearTimeout(seekFeedback.pulseTimer);
     seekFeedback.pulseTimer = setTimeout(function () {
       ripple.style.opacity = "0";
@@ -1869,11 +2267,22 @@ async function boot() {
   tileFeedback.className = "tile-seek-feedback";
   tileFeedback.hidden = true;
   tileFeedback.setAttribute("aria-hidden", "true");
-  function scrubTile(dx, contact) {
+  function scrubTile(dx, dy, contact) {
     const duration = contact.controller.duration();
     if (!duration) return;
-    contact.target = Math.max(0, Math.min(duration - 0.1,
-      contact.start + dx / Math.max(1, contact.width) * duration));
+    const width = Math.max(1, contact.width);
+    const perp = Math.abs(dy);
+    let target;
+    if (perp > 44) {
+      const factor = perp > 170 ? 0.1 : perp > 100 ? 0.25 : 0.5;
+      const base = contact.target ?? contact.start;
+      const stepDx = dx - (contact.prevDx ?? dx);
+      target = Math.max(0, Math.min(duration - 0.1, base + (stepDx / width) * duration * factor));
+    } else {
+      target = Math.max(0, Math.min(duration - 0.1, contact.start + (dx / width) * duration));
+    }
+    contact.prevDx = dx;
+    contact.target = target;
     if (tileFeedback.parentElement !== contact.controller.node) contact.controller.node.appendChild(tileFeedback);
     const delta = Math.round(contact.target - contact.start);
     const sign = delta > 0 ? "+" : delta < 0 ? "-" : "";
@@ -1883,13 +2292,18 @@ async function boot() {
     tileFeedback.hidden = false;
   }
 
+  let mouseSuppressClickUntil = 0;
+
   function cancelTouch() {
     if (touch) {
       clearTimeout(touch.timer);
-      if (touch.phase === "holding") playback.setPlaybackRate(touch.rate);
+      if (touch.phase === "holding") {
+        playback.setPlaybackRate(touch.rate);
+        hidePill(true);
+      }
       touch = null;
     }
-    byId("gesture-feedback").hidden = true;
+    hidePill(true);
     tileFeedback.hidden = true;
     clearSeekFeedback();
     cancelTap();
@@ -1903,18 +2317,22 @@ async function boot() {
       closeVolume();
       showControls();
       event.preventDefault();
-      touchClickUntil = performance.now() + 700;
+      if (event.pointerType === "touch") touchClickUntil = performance.now() + 700;
+      else mouseSuppressClickUntil = performance.now() + 400;
       return;
     }
-    if (event.pointerType !== "touch" && (state.layout === 1 || event.button !== 0)) return;
+    const isTouch = event.pointerType === "touch";
+    if (!isTouch && event.button !== 0) return;
     if (!event.isPrimary || touch) return;
-    touchClickUntil = performance.now() + 1000;
+    if (isTouch) touchClickUntil = performance.now() + 1000;
     if (surface.disabled) {
       cancelTouch();
       return;
     }
-    event.preventDefault();
-    surface.setPointerCapture(event.pointerId);
+    if (isTouch) {
+      event.preventDefault();
+      surface.setPointerCapture(event.pointerId);
+    }
     const frame = player.dataset.videoReady === "true" ? video : byId("swipe-incoming");
     const width = frame.videoWidth || frame.width;
     const height = frame.videoHeight || frame.height;
@@ -1923,55 +2341,64 @@ async function boot() {
       : 0;
     const controller = multiview?.controllerAt(event.clientX, event.clientY);
     touch = {
-      id: event.pointerId, x: event.clientX, y: event.clientY,
+      id: event.pointerId, x: event.clientX, y: event.clientY, prevDx: 0,
       phase: "pending", rate: video.playbackRate, timer: 0, time: performance.now(),
       pan: pan, overflow: overflow,
       controller, start: controller?.position(), width: controller?.node.clientWidth,
       pointerType: event.pointerType,
     };
-    if (event.pointerType === "touch") touch.timer = setTimeout(function () {
+    touch.timer = setTimeout(function () {
       if (!touch || touch.phase !== "pending" || video.paused) return;
       cancelTap();
       touch.phase = "holding";
       playback.setPlaybackRate(2);
-      byId("gesture-feedback").hidden = false;
+      showPill("2×", true);
     }, 200);
   });
-  surface.addEventListener("pointermove", function (event) {
+  function onSurfacePointerMove(event) {
     if (!touch || touch.id !== event.pointerId) return;
     const { dx, dy } = mapRotatedDelta(event.clientX - touch.x, event.clientY - touch.y, isSoftwareRotated());
     if (touch.phase === "swiping") { moveSwipe(dy); return; }
     if (touch.phase === "panning") { panVideo(dx, touch); return; }
-    if (touch.phase === "scrubbing") { scrubTile(dx, touch); return; }
+    if (touch.phase === "scrubbing") { scrubTile(dx, dy, touch); return; }
     if (Math.hypot(dx, dy) <= 12 || touch.phase !== "pending") return;
     clearTimeout(touch.timer);
     cancelTap();
-    touch.phase = Math.abs(dy) > Math.abs(dx) * 1.5 ? "swiping"
+    const isTouch = touch.pointerType === "touch";
+    touch.phase = (isTouch || state.layout > 1) && Math.abs(dy) > Math.abs(dx) * 1.5 ? "swiping"
       : touch.controller && Math.abs(dx) > Math.abs(dy) * 1.5 ? "scrubbing"
-      : touch.overflow > 0 && Math.abs(dx) > Math.abs(dy) * 1.5 ? "panning" : "moving";
+      : isTouch && touch.overflow > 0 && Math.abs(dx) > Math.abs(dy) * 1.5 ? "panning" : "moving";
+    if (!isTouch && (touch.phase === "scrubbing" || touch.phase === "swiping")) {
+      try { surface.setPointerCapture(event.pointerId); } catch {}
+    }
     if (touch.phase === "swiping") { startSwipe(); moveSwipe(dy); }
     if (touch.phase === "panning") panVideo(dx, touch);
-    if (touch.phase === "scrubbing") scrubTile(dx, touch);
-  });
-  surface.addEventListener("pointerup", function (event) {
+    if (touch.phase === "scrubbing") scrubTile(dx, dy, touch);
+  }
+  function onSurfacePointerUp(event) {
     if (!touch || touch.id !== event.pointerId) return;
-    event.preventDefault();
-    touchClickUntil = performance.now() + 1000;
     const ended = touch;
     clearTimeout(ended.timer);
     touch = null;
+    const isTouch = ended.pointerType === "touch";
+    if (isTouch) {
+      event.preventDefault();
+      touchClickUntil = performance.now() + 1000;
+    }
     if (ended.phase === "holding") {
       playback.setPlaybackRate(ended.rate);
-      byId("gesture-feedback").hidden = true;
+      hidePill(true);
+      if (!isTouch) mouseSuppressClickUntil = performance.now() + 400;
       return;
     }
     const rotated = isSoftwareRotated();
     const { dx, dy } = mapRotatedDelta(event.clientX - ended.x, event.clientY - ended.y, rotated);
     if (ended.phase === "scrubbing") {
-      scrubTile(dx, ended);
+      scrubTile(dx, dy, ended);
       tileFeedback.hidden = true;
       if (ended.target !== undefined) ended.controller.seek(ended.target);
       scheduleTimeline();
+      if (!isTouch) mouseSuppressClickUntil = performance.now() + 400;
       return;
     }
     if (ended.phase === "panning") {
@@ -1987,9 +2414,10 @@ async function boot() {
       if (ended.phase === "swiping" && (distance >= threshold || (distance >= 32 && velocity > 0.11)))
         navigate(dy < 0 ? 1 : -1, true);
       else returnSwipe();
+      if (!isTouch) mouseSuppressClickUntil = performance.now() + 400;
       return;
     }
-    if (ended.pointerType !== "touch") { toggle(); return; }
+    if (!isTouch) return;
     const bounds = surface.getBoundingClientRect();
     const fraction = rotated
       ? (ended.y - bounds.top) / bounds.height
@@ -2026,9 +2454,20 @@ async function boot() {
       tap = null;
       if (pending && !pending.started) toggle();
     }, 300) };
+  }
+  surface.addEventListener("pointermove", onSurfacePointerMove);
+  window.addEventListener("pointermove", function (event) {
+    if (touch && touch.pointerType !== "touch") onSurfacePointerMove(event);
+  });
+  surface.addEventListener("pointerup", onSurfacePointerUp);
+  window.addEventListener("pointerup", function (event) {
+    if (touch && touch.pointerType !== "touch") onSurfacePointerUp(event);
   });
   surface.addEventListener("pointercancel", function (event) {
     if (event.pointerId === touch?.id) cancelTouch();
+  });
+  window.addEventListener("pointercancel", function (event) {
+    if (touch && touch.pointerType !== "touch" && event.pointerId === touch.id) cancelTouch();
   });
   surface.addEventListener("lostpointercapture", function (event) {
     if (event.pointerId === touch?.id) cancelTouch();
@@ -2036,13 +2475,20 @@ async function boot() {
   surface.addEventListener("contextmenu", function (event) {
     if (touch || performance.now() < touchClickUntil) event.preventDefault();
   });
-  window.addEventListener("blur", function () { cancelTouch(); closeGridSeek(); });
-  window.addEventListener("pagehide", cancelTouch);
+  window.addEventListener("blur", function () { cancelSpaceHold(); cancelTouch(); closeGridSeek(); });
+  window.addEventListener("pagehide", function () { cancelSpaceHold(); cancelTouch(); });
   document.addEventListener("visibilitychange", function () {
-    if (document.hidden) { cancelTouch(); endWheel(); closeGridSeek(); }
+    if (document.hidden) {
+      cancelSpaceHold();
+      cancelTouch();
+      endWheel();
+      closeGridSeek();
+      stopTimelineLoop();
+      saveProgress(true);
+    }
     multiview?.suspend(document.hidden);
     if (document.hidden) pauseNeighbours();
-    else { warmNeighbours(); warmPreview(); if (state.wantsPlay) play(); }
+    else { warmNeighbours(); warmPreview(); ensureTimelineLoop(); if (state.wantsPlay) play(); }
   });
   window.addEventListener("pagehide", function (event) {
     pauseNeighbours();
@@ -2058,7 +2504,8 @@ async function boot() {
   // Handle touch controls directly; a preceding drag can suppress compatibility clicks.
   let controlTouch = null;
   let controlClick = null;
-  const controls = player.querySelector("footer.chrome");
+  controls.addEventListener("focusin", showControls);
+  controls.addEventListener("focusout", function () { queueMicrotask(showControls); });
   controls.addEventListener("pointerdown", function (event) {
     const button = event.target.closest("button");
     if (event.pointerType === "touch" && event.isPrimary && button && !button.disabled) {
@@ -2069,10 +2516,10 @@ async function boot() {
     }
   });
   controls.addEventListener("pointerup", function (event) {
+    if (!controlTouch || controlTouch.id !== event.pointerId) return;
     const contact = controlTouch;
     controlTouch = null;
-    contact?.button.classList.remove("pressed");
-    if (!contact || contact.id !== event.pointerId) return;
+    contact.button.classList.remove("pressed");
     const onButton = event.target.closest("button") === contact.button;
     const drift = Math.hypot(event.clientX - contact.x, event.clientY - contact.y);
     if (!onButton && drift > 24) return;
@@ -2086,8 +2533,9 @@ async function boot() {
     };
     contact.button.click();
   });
-  controls.addEventListener("pointercancel", function () {
-    controlTouch?.button.classList.remove("pressed");
+  controls.addEventListener("pointercancel", function (event) {
+    if (!controlTouch || controlTouch.id !== event.pointerId) return;
+    controlTouch.button.classList.remove("pressed");
     controlTouch = null;
   });
   player.addEventListener("click", function (event) {
@@ -2101,7 +2549,8 @@ async function boot() {
 
   byId("toggle").onclick = toggle;
   byId("surface").onclick = function (event) {
-    if (event.detail !== 0 && performance.now() < touchClickUntil) return;
+    const now = performance.now();
+    if (event.detail !== 0 && (now < touchClickUntil || now < mouseSuppressClickUntil)) return;
     mark("click_toggle");
     toggle();
   };
@@ -2123,20 +2572,43 @@ async function boot() {
   function pointerAxis(event) {
     return isSoftwareRotated() ? event.clientY : event.clientX;
   }
-  function updateScrub(pos, dragging = true) {
+  function pointerPerp(event, geom) {
+    return geom.rotated
+      ? Math.abs(event.clientX - geom.centerX)
+      : Math.abs(event.clientY - geom.centerY);
+  }
+  function updateScrub(pos, dragging = true, perp = 0) {
     const range = byId("seek");
-    const bounds = range.getBoundingClientRect();
-    const rotated = isSoftwareRotated();
-    const seconds = seekPosition(
-      pos,
-      rotated ? bounds.top : bounds.left,
-      rotated ? bounds.height : bounds.width,
-      Number(range.max),
-    );
+    const geom = measureScrub();
+    const max = Number(range.max) || 1;
+    let seconds;
+    if (dragging && perp > 44 && scrub.prevAxis !== null) {
+      const factor = perp > 170 ? 0.1 : perp > 100 ? 0.25 : 0.5;
+      const span = Math.max(1, (geom.rotated ? geom.height : geom.width) - 12);
+      scrub.dragValue = Math.max(0, Math.min(max, scrub.dragValue + ((pos - scrub.prevAxis) / span) * max * factor));
+      seconds = Math.round(scrub.dragValue * 10) / 10;
+      scrub.precision = factor;
+    } else {
+      seconds = seekPosition(
+        pos,
+        geom.rotated ? geom.top : geom.left,
+        geom.rotated ? geom.height : geom.width,
+        max,
+      );
+      if (dragging) {
+        scrub.dragValue = seconds;
+        scrub.precision = 1;
+      }
+    }
     if (dragging) {
+      scrub.prevAxis = pos;
       range.value = String(seconds);
+      state.hoverPercent = null;
       paintSeek();
       byId("elapsed").textContent = timelineLabel(Number(range.value));
+    } else {
+      state.hoverPercent = (seconds / max) * 100;
+      paintSeek();
     }
     showPreview(dragging ? Number(range.value) : seconds);
   }
@@ -2149,12 +2621,17 @@ async function boot() {
     const current = scrub.generation === state.generation;
     scrub.pointerId = null;
     scrub.pointerPos = null;
+    scrub.pointerPerp = null;
+    scrub.prevAxis = null;
+    scrub.geom = null;
+    scrub.precision = 1;
     delete range.dataset.scrubbing;
     if (range.hasPointerCapture(id)) range.releasePointerCapture(id);
     if (commit && current) seek(target);
     else { hidePreview(); scheduleTimeline(); }
     if (restore && current && state.wantsPlay && !document.hidden) play();
     multiview?.suspend(document.hidden);
+    ensureTimelineLoop();
   }
 
   byId("seek").addEventListener("pointerdown", function (event) {
@@ -2164,18 +2641,32 @@ async function boot() {
     clearTimeout(state.seekTimer);
     state.seekTarget = null;
     state.seekDelta = 0;
+    scrub.geom = null;
+    const geom = measureScrub();
     scrub.pointerId = event.pointerId;
     scrub.pointerPos = null;
+    scrub.pointerPerp = null;
+    scrub.prevAxis = null;
+    scrub.precision = 1;
     scrub.generation = state.generation;
     this.dataset.scrubbing = "true";
     this.setPointerCapture(event.pointerId);
     playback.pause();
     multiview?.suspend(true);
-    updateScrub(pointerAxis(event));
+    updateScrub(pointerAxis(event), true, pointerPerp(event, geom));
   });
   byId("seek").addEventListener("pointermove", function (event) {
-    if (scrub.pointerId === null ? event.pointerType === "touch" : event.pointerId !== scrub.pointerId) return;
+    if (scrub.pointerId !== null || event.pointerType === "touch") return;
+    const geom = measureScrub();
     scrub.pointerPos = pointerAxis(event);
+    scrub.pointerPerp = 0;
+    renderPreview();
+  });
+  document.addEventListener("pointermove", function (event) {
+    if (scrub.pointerId === null || event.pointerId !== scrub.pointerId) return;
+    const geom = measureScrub();
+    scrub.pointerPos = pointerAxis(event);
+    scrub.pointerPerp = pointerPerp(event, geom);
     renderPreview();
   });
   byId("seek").addEventListener("pointerleave", function () {
@@ -2184,7 +2675,8 @@ async function boot() {
   document.addEventListener("pointerup", function (event) {
     if (event.pointerId !== scrub.pointerId) return;
     event.preventDefault();
-    updateScrub(pointerAxis(event));
+    const geom = measureScrub();
+    updateScrub(pointerAxis(event), true, pointerPerp(event, geom));
     finishScrub(true);
   });
   byId("seek").addEventListener("pointercancel", function (event) {
@@ -2331,9 +2823,12 @@ async function boot() {
   });
   if (embedded) {
     window.addEventListener("message", function (event) {
-      if (event.source !== window.parent) return;
-      if (event.data && event.data.type === "stash-tv:exit-fullscreen" && state.softwareFullscreen)
+      if (event.source !== window.parent || !event.data) return;
+      if (event.data.type === "stash-tv:exit-fullscreen" && state.softwareFullscreen)
         exitFullscreen();
+      else if (event.data.type === "stash-tv:viewport-ack" && typeof event.data.fullscreen === "boolean" &&
+               event.data.fullscreen !== state.softwareFullscreen)
+        setSoftwareFullscreen(event.data.fullscreen);
     });
   }
   function toggleMute() {
@@ -2381,13 +2876,19 @@ async function boot() {
     setSource(fallback, currentTime());
     return true;
   }
-  video.addEventListener("durationchange", recoverTruncatedStream);
+  video.addEventListener("durationchange", function () {
+    updateBuffered();
+    recoverTruncatedStream();
+  });
   setInterval(function () {
+    if (document.hidden) return;
     if (state.phase === "playing" && state.sources[state.sourceIndex]?.url.includes(".webm"))
       recoverTruncatedStream();
     updatePreparation();
   }, 500);
-  setInterval(warmNeighbours, 30000);
+  setInterval(function () {
+    if (!document.hidden) warmNeighbours();
+  }, 30000);
   video.addEventListener("loadedmetadata", function () {
     if (!state.scene || video.currentSrc !== state.sourceURL) return;
     if (state.resume) {
@@ -2399,6 +2900,7 @@ async function boot() {
     video.addEventListener(event, function () {
       if (!state.scene || video.currentSrc !== state.sourceURL || state.phase === "error") return;
       setBuffering(true);
+      if (state.wantsPlay || video.seeking) armSourceTimer();
     });
   });
   ["canplay", "seeked"].forEach(function (event) {
@@ -2411,7 +2913,9 @@ async function boot() {
         video.readyState < 2
       )
         return;
+      clearSourceTimer();
       state.pendingSeek = null;
+      updateBuffered();
       presentFrame();
       if (state.phase === "loading") {
         if (state.wantsPlay) play();
@@ -2421,7 +2925,7 @@ async function boot() {
   });
   function onPlaying() {
     if (!state.scene || video.currentSrc !== state.sourceURL) return;
-    clearTimeout(state.sourceTimer);
+    clearSourceTimer();
     presentFrame();
     phase("playing");
     if (!state.playedAt) state.playedAt = performance.now();
@@ -2444,7 +2948,8 @@ async function boot() {
   }
   video.addEventListener("playing", onPlaying);
   video.addEventListener("pause", function () {
-    state.pendingSeek = null;
+    if (!video.seeking) state.pendingSeek = null;
+    if (!state.wantsPlay) clearSourceTimer();
     if (touch && touch.phase === "holding") cancelTouch();
     if (!state.wantsPlay && state.scene && video.currentSrc === state.sourceURL) presentFrame();
     if (state.phase !== "playing") return;
@@ -2455,14 +2960,16 @@ async function boot() {
   });
   video.addEventListener("seeked", function () {
     state.pendingSeek = null;
+    updateBuffered();
     mark("seeked");
     capturePreview();
   });
-  video.addEventListener("progress", function () {
-    if (state.layout === 1 && !player.classList.contains("idle")) paintSeek();
+  video.addEventListener("progress", updateBuffered);
+  video.addEventListener("loadeddata", function () {
+    updateBuffered();
+    capturePreview();
+    warmPreview();
   });
-  video.addEventListener("loadeddata", capturePreview);
-  video.addEventListener("loadeddata", warmPreview);
   video.addEventListener("playing", warmPreview);
   video.addEventListener("ended", function () {
     if (!state.scene || video.currentSrc !== state.sourceURL || !video.ended) return;
@@ -2474,6 +2981,7 @@ async function boot() {
     if (state.phase !== "playing") scheduleTimeline();
     if (!state.scene || video.currentSrc !== state.sourceURL || state.resume ||
         video.paused || video.ended || video.seeking || video.readyState < 2) return;
+    clearSourceTimer();
     if (["loading", "ready", "paused"].includes(state.phase)) {
       presentFrame();
       onPlaying();
@@ -2487,7 +2995,7 @@ async function boot() {
       byId("notice").textContent = "Original format unavailable. Trying a compatible stream.";
       setSource(state.sourceIndex + 1, position);
     } else {
-      clearTimeout(state.sourceTimer);
+      clearSourceTimer();
       phase("error", embedded ? "Original video could not play. Retry or open the standalone player." :
         "Video could not load. Retry or choose another quality.");
       showControls();
@@ -2522,6 +3030,7 @@ async function boot() {
   document.addEventListener("webkitfullscreenchange", updateFullscreen);
   function onViewportResize() {
     syncSoftwareRotation();
+    scrub.geom = null;
     if (swipe.phase === "dragging")
       swipe.height = (state.layout > 1 ? player : byId("primary-view")).clientHeight;
     positionMarkers();
@@ -2531,6 +3040,54 @@ async function boot() {
   window.addEventListener("resize", onViewportResize);
   window.visualViewport?.addEventListener("resize", onViewportResize);
   matchMedia("(orientation: landscape)").addEventListener?.("change", onViewportResize);
+  const spaceHold = { down: false, active: false, rate: 1, timer: 0 };
+  function cancelSpaceHold() {
+    if (!spaceHold.down && !spaceHold.active) return;
+    clearTimeout(spaceHold.timer);
+    spaceHold.timer = 0;
+    const wasActive = spaceHold.active;
+    const restoreRate = spaceHold.rate;
+    spaceHold.down = false;
+    spaceHold.active = false;
+    if (wasActive) {
+      playback.setPlaybackRate(restoreRate);
+      hidePill(true);
+    }
+  }
+  const SPEED_STEPS = [0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
+  function stepPlaybackRate(direction) {
+    const current = video.playbackRate;
+    let idx = SPEED_STEPS.findIndex(v => Math.abs(v - current) < 0.05);
+    if (idx < 0) idx = SPEED_STEPS.indexOf(1);
+    const next = SPEED_STEPS[Math.max(0, Math.min(SPEED_STEPS.length - 1, idx + direction))];
+    if (next !== current) playback.setPlaybackRate(next);
+    showPill(next + "×");
+    showControls();
+  }
+  async function togglePiP() {
+    if (state.layout > 1 || !document.pictureInPictureEnabled || video.disablePictureInPicture) return;
+    try {
+      if (document.pictureInPictureElement) await document.exitPictureInPicture();
+      else if (video.readyState >= 1) await video.requestPictureInPicture();
+    } catch {}
+  }
+  document.addEventListener("keyup", function (event) {
+    if (event.key !== " " && event.keyCode !== 32) return;
+    if (!spaceHold.down) return;
+    clearTimeout(spaceHold.timer);
+    spaceHold.timer = 0;
+    const wasActive = spaceHold.active;
+    const restoreRate = spaceHold.rate;
+    spaceHold.down = false;
+    spaceHold.active = false;
+    if (wasActive) {
+      playback.setPlaybackRate(restoreRate);
+      hidePill(true);
+    } else {
+      mark("key_toggle");
+      toggle();
+    }
+  });
   document.addEventListener("keydown", function (event) {
     if (
       event.ctrlKey ||
@@ -2542,7 +3099,8 @@ async function boot() {
     )
       return;
     if (
-      event.target === byId("volume") &&
+      event.target.tagName === "INPUT" &&
+      event.target.type === "range" &&
       [
         "ArrowLeft",
         "ArrowRight",
@@ -2557,28 +3115,46 @@ async function boot() {
       showControls();
       return;
     }
-    if (([byId("mute"), byId("volume-mute")].includes(event.target) &&
-         (event.key === " " || event.keyCode === 32)) ||
-        ([byId("layout-two"), byId("layout-four")].includes(event.target) &&
-         (event.key === " " || event.key === "Enter"))) {
-      event.preventDefault();
-      if (!event.repeat) event.target.click();
-      return;
-    }
-    if (event.target === byId("delete") && (event.key === " " || event.keyCode === 32)) {
-      event.preventDefault();
-      if (!event.repeat) deleteScene(event);
-      return;
-    }
-    if (event.target.classList.contains("marker-tick") &&
-        (event.key === " " || event.key === "Enter")) {
-      event.preventDefault();
-      if (!event.repeat) event.target.click();
+    if (
+      event.target.tagName === "BUTTON" &&
+      event.target !== surface &&
+      (event.key === " " || event.key === "Enter" || event.keyCode === 32 || event.keyCode === 13)
+    ) {
+      if (event.target === byId("delete") && (event.key === " " || event.keyCode === 32)) {
+        event.preventDefault();
+        if (!event.repeat) deleteScene(event);
+      } else if (event.target.classList.contains("marker-tick") ||
+                 [byId("mute"), byId("volume-mute"), byId("layout-two"), byId("layout-four")].includes(event.target)) {
+        event.preventDefault();
+        if (!event.repeat) event.target.click();
+      }
+      showControls();
       return;
     }
     const action = remoteAction(event);
     if (!action) return;
     event.preventDefault();
+    // Hold Spacebar while playing accelerates to 2x; quick tap pauses on keyup.
+    if (action === "toggle" && (event.key === " " || event.keyCode === 32)) {
+      if (event.repeat) return;
+      if (!video.paused && scrub.pointerId === null && state.phase !== "error") {
+        spaceHold.down = true;
+        spaceHold.active = false;
+        spaceHold.rate = video.playbackRate;
+        clearTimeout(spaceHold.timer);
+        spaceHold.timer = setTimeout(function () {
+          spaceHold.timer = 0;
+          if (!spaceHold.down || video.paused) return;
+          spaceHold.active = true;
+          playback.setPlaybackRate(2);
+          showPill("2×", true);
+        }, 200);
+        return;
+      }
+      mark("key_toggle");
+      toggle();
+      return;
+    }
     if (action.type === "seek-percent") {
       if (!event.repeat && state.scene) {
         mark("key_seek_" + action.percent);
@@ -2595,23 +3171,38 @@ async function boot() {
     }
     if (
       event.repeat &&
-      ["previous", "random", "next", "toggle", "delete", "fullscreen"].includes(action)
+      ["previous", "random", "next", "toggle", "delete", "fullscreen", "mute", "pip"].includes(action)
     )
       return;
     mark("key_" + action);
     if (action === "previous") navigate(-1);
     else if (action === "next") navigate(1);
     else if (action === "random") random();
-    else if (action === "backward") queueSeek(-10, true, event.repeat);
-    else if (action === "forward") queueSeek(10, true, event.repeat);
-    else if (action === "backward-minute") queueSeek(-60, true, event.repeat);
-    else if (action === "forward-minute") queueSeek(60, true, event.repeat);
-    else if (action === "delete") deleteScene(event);
+    else if (action === "backward") { showKeySeekHud(-10); queueSeek(-10, true, event.repeat); }
+    else if (action === "forward") { showKeySeekHud(10); queueSeek(10, true, event.repeat); }
+    else if (action === "backward-minute") { showKeySeekHud(-60); queueSeek(-60, true, event.repeat); }
+    else if (action === "forward-minute") { showKeySeekHud(60); queueSeek(60, true, event.repeat); }
+    else if (action === "frame-back" || action === "frame-forward") {
+      if (video.paused && state.scene && state.layout === 1)
+        seek(currentTime() + (action === "frame-forward" ? 1 / 30 : -1 / 30), false);
+    } else if (action === "rate-up" || action === "rate-down") {
+      stepPlaybackRate(action === "rate-up" ? 1 : -1);
+    } else if (action === "pip") {
+      void togglePiP();
+    } else if (action === "mute") {
+      toggleMute();
+      const silent = video.muted || video.volume === 0;
+      showPill(silent ? "Muted" : Math.round(video.volume * 100) + "%");
+      showActionOsd(silent ? "muted" : "volume");
+    } else if (action === "delete") deleteScene(event);
     else if (action === "fullscreen") { if (fullscreen()) exitFullscreen(); else enterFullscreen(); }
     else if (action === "volume-up" || action === "volume-down") {
       const volume = video.muted ? 0 : video.volume;
-      playback.setVolume(volume + (action === "volume-up" ? 0.05 : -0.05));
-      playback.setMuted(video.volume === 0);
+      const next = Math.max(0, Math.min(1, Math.round((volume + (action === "volume-up" ? 0.05 : -0.05)) * 20) / 20));
+      playback.setVolume(next);
+      playback.setMuted(next === 0);
+      showPill(next === 0 ? "Muted" : Math.round(next * 100) + "%");
+      showActionOsd(next === 0 ? "muted" : "volume");
       showControls();
     } else if (action === "toggle") toggle();
     else showControls();
@@ -2621,7 +3212,7 @@ async function boot() {
     if (!event.persisted) playback.destroy();
   });
   setInterval(function () {
-    if (state.phase === "playing") saveProgress();
+    if (!document.hidden && state.phase === "playing") saveProgress();
   }, 15000);
   focusSurface();
   await loadQueue(params.get("scene"));

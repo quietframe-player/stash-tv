@@ -23,23 +23,23 @@ function cacheWorker(estimate = async () => ({ quota: 8 * 1024 ** 3, usage: 0 })
     crypto, TextEncoder, URL, Response, Headers, Uint8Array, Uint32Array, AbortController, ReadableStream, fetch: network,
   });
   return {
-    fetch: request => {
+    fetch: (request, clientId = "default") => {
       let responded = null;
-      handlers.fetch({ request, respondWith: response => { responded = response; } });
+      handlers.fetch({ request, clientId, respondWith: response => { responded = response; } });
       return responded ? Promise.resolve(responded) : Promise.resolve(null);
     },
-    notify: input => {
+    notify: (input, clientId = "default") => {
       handlers.message({
-        data: input, source: { url: "https://stash.example/plugin/stash-tv/assets/index.html" },
+        data: input, source: { id: clientId, url: "https://stash.example/plugin/stash-tv/assets/index.html" },
         ports: [], waitUntil: () => {},
       });
     },
     evictChunk: start => { for (const key of data.keys()) if (key.endsWith("/" + start)) data.delete(key); },
     chunkReads: () => chunkReads,
-    async request(input) {
+    async request(input, clientId = "default") {
       let output;
       await new Promise(resolve => handlers.message({
-        data: input, source: { url: "https://stash.example/plugin/stash-tv/assets/index.html" },
+        data: input, source: { id: clientId, url: "https://stash.example/plugin/stash-tv/assets/index.html" },
         ports: [{ postMessage: value => { output = value; } }], waitUntil: promise => promise.then(resolve),
       }));
       if (output.error) throw new Error(output.error);
@@ -222,4 +222,163 @@ test("active message aborts open streams for inactive videos immediately", async
   worker.notify({ type: "active", urls: [urls[1]] });
   expect(await pending).toBe("errored");
   expect(aborted).toBe(true);
+});
+
+test("one tab cannot abort another tab's active stream or evict its retained cache", async () => {
+  const total = 10 * 1024 ** 2;
+  const cachedLen = 1024 ** 2;
+  const preparedA = {
+    url: urls[0],
+    bytes: cachedLen,
+    total,
+    mime: "video/mp4",
+    modified: "",
+    signature: "tab-a",
+    seconds: 0,
+    ranges: [{ start: 0, end: cachedLen - 1, data: new ArrayBuffer(cachedLen) }],
+  };
+  let abortedA = false;
+  let releaseUpstreamA;
+  const worker = cacheWorker(
+    undefined,
+    async (url, options) => {
+      options.signal.addEventListener("abort", () => { abortedA = true; });
+      const [, start, end] = /^bytes=(\d+)-(\d+)$/.exec(options.headers.get("Range")).map(Number);
+      await new Promise(resolve => { releaseUpstreamA = resolve; });
+      return new Response(new Uint8Array(end - start + 1), {
+        status: 206,
+        headers: { "Content-Range": "bytes " + start + "-" + end + "/" + total },
+      });
+    },
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/140.0.0.0 Mobile/15E148 Safari/604.1",
+  );
+  await worker.request({ type: "store", urls: [urls[0]], prepared: preparedA }, "tab-a");
+  const responseA = await worker.fetch({ method: "GET", destination: "video", url: urls[0], headers: new Headers({ Range: "bytes=0-" }) }, "tab-a");
+  const readerA = responseA.body.getReader();
+  await readerA.read();
+  const pendingA = readerA.read();
+  await new Promise(r => setTimeout(r, 10));
+  // Tab B updates its active streams and retains its own URLs; Tab A must stay untouched.
+  worker.notify({ type: "active", urls: [urls[1]] }, "tab-b");
+  const retainedB = await worker.request({ type: "retain", urls: [urls[1]], activeUrls: [urls[1]] }, "tab-b");
+  expect(abortedA).toBe(false);
+  expect(retainedB.count).toBe(1);
+  releaseUpstreamA();
+  const chunk = await pendingA;
+  expect(chunk.done).toBe(false);
+  expect(chunk.value.byteLength).toBeGreaterThan(0);
+  await readerA.cancel();
+});
+
+test("upstream continuation fetches enforce a global concurrency cap of four", async () => {
+  const total = 6 * 1024 ** 2;
+  const cachedLen = 1024 ** 2;
+  let activeFetches = 0, maxConcurrent = 0;
+  const resolvers = [];
+  const worker = cacheWorker(
+    undefined,
+    async (url, options) => {
+      activeFetches++;
+      maxConcurrent = Math.max(maxConcurrent, activeFetches);
+      const [, start, end] = /^bytes=(\d+)-(\d+)$/.exec(options.headers.get("Range")).map(Number);
+      await new Promise(resolve => resolvers.push(resolve));
+      activeFetches--;
+      return new Response(new Uint8Array(end - start + 1), {
+        status: 206,
+        headers: { "Content-Range": "bytes " + start + "-" + end + "/" + total },
+      });
+    },
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/140.0.0.0 Mobile/15E148 Safari/604.1",
+  );
+  for (let i = 0; i < 6; i++) {
+    await worker.request({
+      type: "store",
+      urls,
+      prepared: {
+        url: urls[i], bytes: cachedLen, total, mime: "video/mp4", modified: "",
+        signature: "cap-" + i, seconds: 0,
+        ranges: [{ start: 0, end: cachedLen - 1, data: new ArrayBuffer(cachedLen) }],
+      },
+    });
+  }
+  const reads = [];
+  const readers = [];
+  for (let i = 0; i < 6; i++) {
+    const res = await worker.fetch({ method: "GET", destination: "video", url: urls[i], headers: new Headers({ Range: "bytes=0-" }) });
+    const r = res.body.getReader();
+    readers.push(r);
+    await r.read(); // consume cached 1 MiB
+    reads.push(r.read()); // trigger upstream continuation
+  }
+  await new Promise(r => setTimeout(r, 20));
+  expect(maxConcurrent).toBe(4);
+  expect(activeFetches).toBe(4);
+  while (resolvers.length || activeFetches > 0) {
+    while (resolvers.length) resolvers.shift()();
+    await new Promise(r => setTimeout(r, 10));
+  }
+  await Promise.all(reads);
+  await Promise.all(readers.map(r => r.cancel()));
+});
+
+test("upstream continuation streams first bytes immediately without waiting for the full 4 MiB range", async () => {
+  const total = 8 * 1024 ** 2;
+  const cachedLen = 1024 ** 2;
+  const firstChunk = new Uint8Array(64 * 1024).fill(7);
+  let releaseRest;
+  const worker = cacheWorker(
+    undefined,
+    async (url, options) => {
+      const [, start, end] = /^bytes=(\d+)-(\d+)$/.exec(options.headers.get("Range")).map(Number);
+      const restLen = end - start + 1 - firstChunk.byteLength;
+      let sentFirst = false;
+      const body = new ReadableStream({
+        async pull(controller) {
+          if (!sentFirst) {
+            sentFirst = true;
+            controller.enqueue(firstChunk);
+            return;
+          }
+          await new Promise(resolve => { releaseRest = resolve; });
+          controller.enqueue(new Uint8Array(restLen));
+          controller.close();
+        },
+      });
+      return new Response(body, {
+        status: 206,
+        headers: { "Content-Range": "bytes " + start + "-" + end + "/" + total },
+      });
+    },
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) CriOS/140.0.0.0 Mobile/15E148 Safari/604.1",
+  );
+  await worker.request({
+    type: "store",
+    urls,
+    prepared: {
+      url: urls[0], bytes: cachedLen, total, mime: "video/mp4", modified: "",
+      signature: "stream-ttfb", seconds: 0,
+      ranges: [{ start: 0, end: cachedLen - 1, data: new ArrayBuffer(cachedLen) }],
+    },
+  });
+  const res = await worker.fetch({ method: "GET", destination: "video", url: urls[0], headers: new Headers({ Range: "bytes=0-" }) });
+  const reader = res.body.getReader();
+  await reader.read(); // cached prefix
+  const firstUpstream = await reader.read(); // must resolve immediately before releaseRest!
+  expect(firstUpstream.done).toBe(false);
+  expect(firstUpstream.value.byteLength).toBe(64 * 1024);
+  expect(firstUpstream.value[0]).toBe(7);
+  releaseRest?.();
+  await reader.cancel();
+});
+
+test("speculative store in one tab cannot evict another live tab's retained range under tight quota", async () => {
+  const worker = cacheWorker(async () => ({ quota: 40, usage: await worker.used() }));
+  const storedA = await worker.request({ type: "store", urls: [urls[0]], prepared: item(0, 24) }, "tab-a");
+  expect(storedA.stored).toBe(true);
+  // Quota * 0.8 = 32 bytes; Tab B's 24-byte entry cannot fit alongside Tab A's 24-byte retained entry.
+  const storedB = await worker.request({ type: "store", urls: [urls[1]], prepared: item(1, 24) }, "tab-b");
+  expect(storedB.stored).toBe(false);
+  const hitA = await worker.fetch({ method: "GET", destination: "video", url: urls[0], headers: new Headers({ Range: "bytes=0-" }) }, "tab-a");
+  expect(hitA).not.toBeNull();
+  expect(hitA.headers.get("X-Stash-TV-Cache")).toBe("hit");
 });

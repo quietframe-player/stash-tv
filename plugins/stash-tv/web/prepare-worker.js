@@ -18,6 +18,19 @@ function trackShift(track, movieTimescale) {
   return edits.at(-1).media_time / track.mdia.mdhd.timescale - lead;
 }
 
+function uncoveredBytes(sortedRanges, start, end) {
+  if (end < start) return 0;
+  let cursor = start, missing = 0;
+  for (const range of sortedRanges) {
+    if (range.end < cursor) continue;
+    if (range.start > end) break;
+    if (range.start > cursor) missing += range.start - cursor;
+    cursor = Math.max(cursor, range.end + 1);
+  }
+  if (cursor <= end) missing += end - cursor + 1;
+  return missing;
+}
+
 async function prepare(input, signal) {
   const url = new URL(input.url);
   if (url.origin !== location.origin || !/\/scene\/\d+\/stream$/.test(url.pathname))
@@ -76,11 +89,12 @@ async function prepare(input, signal) {
   const shift = trackShift(track, info.timescale);
   const duration = info.duration / info.timescale;
   const target = Math.max(0, Math.min(input.seconds, duration - 0.05));
-  // Limit how long a high-bitrate neighbour spends competing for bandwidth.
-  // Keep the preceding keyframe and aim for two to six seconds after the checkpoint.
+  // Budget the actual byte span of complete samples from the preceding keyframe through
+  // the checkpoint, then add optional lookahead only while remaining within startupBytes.
   const maxSeconds = Number.isFinite(input.startupSeconds) ? Math.max(2, Math.min(STARTUP_SECONDS, input.startupSeconds)) : STARTUP_SECONDS;
   const maxBytes = Number.isFinite(input.startupBytes) ? Math.max(2 * 1024 * 1024, Math.min(ITEM_LIMIT, input.startupBytes)) : STARTUP_BYTES;
-  const startupSeconds = Math.max(2, Math.min(maxSeconds, maxBytes * duration / total));
+  const byteBudget = Math.min(maxBytes, ITEM_LIMIT - bytes);
+  if (byteBudget <= 0) throw new Error("Preparation byte limit");
   let first = -1;
   for (let i = 0; i < track.samples.length; i++) {
     const sample = track.samples[i];
@@ -89,23 +103,52 @@ async function prepare(input, signal) {
   if (first < 0 && track.samples[0]?.is_sync && track.samples[0].cts / track.samples[0].timescale - shift > target)
     first = 0;
   if (first < 0) throw new Error("No preceding keyframe");
-  let start = track.samples[first].offset, end = start;
+  let reqStart = track.samples[first].offset;
+  let reqEnd = reqStart + track.samples[first].size - 1;
+  const lookahead = [];
   for (const item of info.tracks) {
-    const samples = file.getTrackById(item.id).samples;
-    const delay = trackShift(file.getTrackById(item.id), info.timescale);
-    for (let i = item.id === track.tkhd.track_id ? first : 0; i < samples.length; i++) {
+    const t = file.getTrackById(item.id);
+    const samples = t.samples;
+    const delay = trackShift(t, info.timescale);
+    const isPrimaryVideo = item.id === track.tkhd.track_id;
+    let reachedTarget = false;
+    for (let i = isPrimaryVideo ? first : 0; i < samples.length; i++) {
       const sample = samples[i];
       const seconds = sample.cts / sample.timescale - delay;
-      if (item.type !== "video" && seconds + sample.duration / sample.timescale < target) continue;
-      if (seconds > target + startupSeconds) break;
-      start = Math.min(start, sample.offset);
-      end = Math.max(end, sample.offset + sample.size - 1);
+      const sampleEnd = sample.offset + sample.size - 1;
+      if (!isPrimaryVideo && seconds + sample.duration / sample.timescale < target) continue;
+      if (seconds > target + maxSeconds) break;
+      const required = isPrimaryVideo
+        ? (seconds <= target + 0.05 || !reachedTarget)
+        : (seconds <= target + 0.05);
+      if (isPrimaryVideo && seconds >= target) reachedTarget = true;
+      if (required) {
+        reqStart = Math.min(reqStart, sample.offset);
+        reqEnd = Math.max(reqEnd, sampleEnd);
+      } else {
+        lookahead.push({ seconds, start: sample.offset, end: sampleEnd });
+      }
     }
   }
-  start = Math.max(0, start - RANGE_LOOKBEHIND);
-  end = Math.min(end, start + ITEM_LIMIT - bytes - 1);
+  const existingRanges = [...ranges].sort((a, b) => a.start - b.start);
+  let start = Math.max(0, reqStart - RANGE_LOOKBEHIND);
+  let end = reqEnd;
+  if (uncoveredBytes(existingRanges, start, end) > byteBudget) {
+    // Try without extra lookbehind before giving up on a tight GOP.
+    start = reqStart;
+    if (uncoveredBytes(existingRanges, start, end) > byteBudget)
+      throw new Error("Checkpoint exceeds startup budget");
+  }
+  lookahead.sort((a, b) => a.seconds - b.seconds);
+  for (const sample of lookahead) {
+    const nextStart = Math.min(start, Math.max(0, sample.start - RANGE_LOOKBEHIND));
+    const nextEnd = Math.max(end, sample.end);
+    if (uncoveredBytes(existingRanges, nextStart, nextEnd) > byteBudget) break;
+    start = nextStart;
+    end = nextEnd;
+  }
   let cursor = start;
-  for (const range of [...ranges].sort((a, b) => a.start - b.start)) {
+  for (const range of existingRanges) {
     if (range.end < cursor || range.start > end) continue;
     if (range.start > cursor) await read(cursor, range.start - 1);
     cursor = Math.max(cursor, range.end + 1);

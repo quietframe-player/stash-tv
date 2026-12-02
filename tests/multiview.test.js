@@ -21,6 +21,11 @@ test("solid paired padding is excluded from the picture with a resampling margin
   expect(frameInsets(picture(10, 10), 160, 90)).toEqual({x:0,y:11/90});
   expect(frameInsets(picture(0, 0, 16, 16), 160, 90)).toEqual({x:17/160,y:0});
   expect(frameInsets(picture(0, 0, 54, 54), 160, 90)).toEqual({x:55/160,y:0});
+  const noisy = picture(10, 10);
+  // Two stray noisy pixels inside the black letterbox bar must not cancel crop detection.
+  noisy.set([40, 42, 45, 255], (3 * 160 + 20) * 4);
+  noisy.set([38, 40, 41, 255], (86 * 160 + 140) * 4);
+  expect(frameInsets(noisy, 160, 90)).toEqual({x:0,y:11/90});
 });
 
 test("black fades and asymmetric dark scenery do not cause a crop", () => {

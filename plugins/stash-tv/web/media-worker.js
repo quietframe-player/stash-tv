@@ -4,6 +4,7 @@ const ITEM_LIMIT = 64 * 1024 * 1024;
 const CHUNK = 2 * 1024 * 1024;
 const UPSTREAM_CHUNK = 4 * 1024 * 1024;
 const MAX_LARGE_STREAMS_PER_URL = 2;
+const MAX_UPSTREAM_CONCURRENCY = 4;
 const TTL = 10 * 60 * 1000;
 const root = new URL("./_media/", self.location.href);
 let writes = Promise.resolve();
@@ -12,6 +13,9 @@ let indexMap = null;
 let indexLoad = null;
 const urlMap = new Map();
 const activeStreams = new Map();
+const clientWanted = new Map();
+let upstreamInFlight = 0;
+const upstreamQueue = [];
 
 function openCache() { return cachePromise ||= caches.open(CACHE); }
 async function hash(url) {
@@ -22,16 +26,52 @@ function key(id, part = "index") { return new URL(id + "/" + part, root).href; }
 function rangeKey(entry, range) {
   return key(entry.id, (entry.revision ? entry.revision + "/" : "") + range.start);
 }
-function abortInactiveStreams(keepUrls) {
+
+function acquireUpstream(signal) {
+  if (signal.aborted) return Promise.reject(new Error("Stream aborted"));
+  if (upstreamInFlight < MAX_UPSTREAM_CONCURRENCY) {
+    upstreamInFlight++;
+    return Promise.resolve();
+  }
+  return new Promise((resolve, reject) => {
+    const waiter = { resolve, reject };
+    const onAbort = () => {
+      const idx = upstreamQueue.indexOf(waiter);
+      if (idx >= 0) upstreamQueue.splice(idx, 1);
+      reject(new Error("Stream aborted"));
+    };
+    waiter.onAbort = onAbort;
+    waiter.signal = signal;
+    signal.addEventListener("abort", onAbort, { once: true });
+    upstreamQueue.push(waiter);
+  });
+}
+function releaseUpstream() {
+  upstreamInFlight = Math.max(0, upstreamInFlight - 1);
+  while (upstreamInFlight < MAX_UPSTREAM_CONCURRENCY && upstreamQueue.length) {
+    const waiter = upstreamQueue.shift();
+    waiter.signal.removeEventListener("abort", waiter.onAbort);
+    if (waiter.signal.aborted) continue;
+    upstreamInFlight++;
+    waiter.resolve();
+    return;
+  }
+}
+
+function abortInactiveStreams(clientId, keepUrls) {
+  const byUrl = activeStreams.get(clientId);
+  if (!byUrl) return;
   const keep = new Set(keepUrls || []);
-  for (const [streamUrl, set] of activeStreams) {
+  for (const [streamUrl, set] of [...byUrl.entries()]) {
     if (keep.has(streamUrl)) continue;
     for (const handle of [...set]) handle.abort();
   }
 }
-function trackStream(streamUrl, handle) {
-  let set = activeStreams.get(streamUrl);
-  if (!set) { set = new Set(); activeStreams.set(streamUrl, set); }
+function trackStream(clientId, streamUrl, handle) {
+  let byUrl = activeStreams.get(clientId);
+  if (!byUrl) { byUrl = new Map(); activeStreams.set(clientId, byUrl); }
+  let set = byUrl.get(streamUrl);
+  if (!set) { set = new Set(); byUrl.set(streamUrl, set); }
   if (handle.large) {
     const existing = [...set].filter(item => item.large);
     while (existing.length >= MAX_LARGE_STREAMS_PER_URL) existing.shift().abort();
@@ -39,8 +79,36 @@ function trackStream(streamUrl, handle) {
   set.add(handle);
   return () => {
     set.delete(handle);
-    if (!set.size) activeStreams.delete(streamUrl);
+    if (!set.size) byUrl.delete(streamUrl);
+    if (!byUrl.size) activeStreams.delete(clientId);
   };
+}
+async function collectWanted(clientId, ownWanted) {
+  clientWanted.set(clientId, ownWanted);
+  if (self.clients?.matchAll) {
+    try {
+      const live = new Set((await self.clients.matchAll({ type: "window" })).map(c => c.id));
+      for (const id of [...clientWanted.keys()]) {
+        if (id !== clientId && id !== "default" && !live.has(id)) clientWanted.delete(id);
+      }
+    } catch {}
+  }
+  const otherWanted = new Set();
+  const combined = [];
+  const seen = new Set();
+  // Protect other live tabs' retained entries first so a speculative write in one tab
+  // cannot evict a range another live tab is actively relying on.
+  for (const [otherClient, list] of clientWanted) {
+    if (otherClient === clientId) continue;
+    for (const id of list) {
+      otherWanted.add(id);
+      if (!seen.has(id)) { seen.add(id); combined.push(id); }
+    }
+  }
+  for (const id of ownWanted) {
+    if (!seen.has(id)) { seen.add(id); combined.push(id); }
+  }
+  return { wanted: combined, otherWanted };
 }
 async function entries(cache) {
   const keys = await cache.keys();
@@ -84,7 +152,7 @@ async function budget(cache) {
   } catch {}
   return LIMIT;
 }
-async function prune(cache, wanted, limit, slots = 4) {
+async function prune(cache, wanted, limit, slots = 4, ownWanted = wanted) {
   const list = (await entries(cache)).sort((a, b) => wanted
     ? wanted.indexOf(a.id) - wanted.indexOf(b.id) : b.stored - a.stored);
   let bytes = 0, count = 0;
@@ -96,7 +164,13 @@ async function prune(cache, wanted, limit, slots = 4) {
       bytes += entry.bytes; count++;
       keep.add(entry.key);
       for (const range of entry.ranges) keep.add(rangeKey(entry, range));
-      retained.push({ signature: entry.signature, seconds: entry.seconds });
+      retained.push({
+        id: entry.id,
+        urlIndex: ownWanted ? ownWanted.indexOf(entry.id) : -1,
+        signature: entry.signature,
+        seconds: entry.seconds,
+        stored: entry.stored,
+      });
     }
   }
   for (const request of await cache.keys()) if (!keep.has(request.url)) await cache.delete(request.url);
@@ -107,22 +181,29 @@ self.addEventListener("activate", event => event.waitUntil(self.clients.claim())
 self.addEventListener("message", event => {
   if (!event.source?.url?.startsWith(new URL("./", self.location.href).href)) return;
   const input = event.data;
+  const clientId = event.source?.id || "default";
   if (input?.type === "active") {
-    abortInactiveStreams(input.urls);
+    abortInactiveStreams(clientId, input.urls);
+    if (input.close) clientWanted.delete(clientId);
+    else if (Array.isArray(input.urls) && input.urls.length) {
+      openCache().then(loadIndexes).then(() => syncUrlMap(input.urls)).catch(() => {});
+    }
     return;
   }
   const port = event.ports[0];
   if (!port) return;
-  if (input?.type === "retain" && Array.isArray(input.activeUrls)) abortInactiveStreams(input.activeUrls);
+  if (input?.type === "retain" && Array.isArray(input.activeUrls)) abortInactiveStreams(clientId, input.activeUrls);
   writes = writes.catch(() => {}).then(async () => {
     const cache = await openCache();
     await loadIndexes(cache);
     const limit = await budget(cache);
-    const wanted = await Promise.all((input.urls || []).slice(0, 16).map(hash));
+    const ownWanted = await Promise.all((input.urls || []).slice(0, 16).map(hash));
+    const { wanted, otherWanted } = await collectWanted(clientId, ownWanted);
     const slots = Math.max(4, wanted.length);
+    const mapUrls = [...(input.urls || []), ...(input.activeUrls || [])];
     if (input.type === "retain") {
-      const stats = await prune(cache, wanted, limit, slots);
-      await syncUrlMap(input.urls);
+      const stats = await prune(cache, wanted, limit, slots, ownWanted);
+      await syncUrlMap(mapUrls);
       return { ...stats, limit };
     }
     if (input.type === "store") {
@@ -136,17 +217,18 @@ self.addEventListener("message", event => {
       const id = await hash(url.href);
       const priority = wanted.indexOf(id);
       const higher = (await entries(cache)).filter(entry => entry.id !== id &&
-        Date.now() - entry.stored <= TTL && wanted.includes(entry.id) && wanted.indexOf(entry.id) < priority);
+        Date.now() - entry.stored <= TTL &&
+        (otherWanted.has(entry.id) || (wanted.includes(entry.id) && wanted.indexOf(entry.id) < priority)));
       if (priority < 0 || higher.length >= slots || higher.reduce((sum, entry) => sum + entry.bytes, 0) + value.bytes > limit) {
-        const stats = await prune(cache, wanted, limit, slots);
-        await syncUrlMap(input.urls);
+        const stats = await prune(cache, wanted, limit, slots, ownWanted);
+        await syncUrlMap(mapUrls);
         return { ...stats, limit, stored: false };
       }
       const old = await cache.match(key(id));
       if (old) await remove(cache, { ...(await old.json()), key: key(id) });
       const revision = crypto.getRandomValues(new Uint32Array(4)).join("-");
       const entry = { id, revision, ranges: [] };
-      await prune(cache, wanted, limit - value.bytes, slots - 1);
+      await prune(cache, wanted, limit - value.bytes, slots - 1, ownWanted);
       try {
         for (const range of value.ranges) for (let offset = 0; offset < range.data.byteLength; offset += CHUNK) {
           const data = new Uint8Array(range.data, offset, Math.min(CHUNK, range.data.byteLength - offset));
@@ -166,12 +248,98 @@ self.addEventListener("message", event => {
         throw error;
       }
     }
-    const stats = await prune(cache, wanted, limit, slots);
-    await syncUrlMap(input.urls);
+    const stats = await prune(cache, wanted, limit, slots, ownWanted);
+    await syncUrlMap(mapUrls);
     return { ...stats, limit, stored: true };
   });
   event.waitUntil(writes.then(result => port.postMessage({ result }), error => port.postMessage({ error: error.message })));
 });
+
+// Stream a bounded (<=4 MiB) upstream fetch into a local chunk queue as bytes arrive:
+// downstream consumers receive the very first bytes with zero stall while the background
+// pump drains the bounded chunk and releases the HTTP/1.1 socket even under backpressure.
+function startUpstreamPump(requestUrl, baseHeaders, startByte, endByte, entry, signal) {
+  const expectedLen = endByte - startByte + 1;
+  const chunks = [];
+  let done = false;
+  let error = null;
+  let reader = null;
+  let waiter = null;
+  const wake = () => {
+    if (!waiter) return;
+    const fn = waiter;
+    waiter = null;
+    fn();
+  };
+  const cancel = () => {
+    if (!error) error = new Error("Stream aborted");
+    done = true;
+    chunks.length = 0;
+    reader?.cancel().catch(() => {});
+    wake();
+  };
+  if (signal.aborted) cancel();
+  else signal.addEventListener("abort", cancel, { once: true });
+
+  (async () => {
+    try {
+      await acquireUpstream(signal);
+    } catch (err) {
+      error ||= err;
+      done = true;
+      wake();
+      return;
+    }
+    try {
+      const headers = new Headers(baseHeaders);
+      headers.set("Range", "bytes=" + startByte + "-" + endByte);
+      const response = await fetch(requestUrl, { headers, credentials: "same-origin", signal });
+      if (response.status !== 206 ||
+          response.headers.get("Content-Range") !== "bytes " + startByte + "-" + endByte + "/" + entry.total ||
+          (response.headers.get("Last-Modified") || "") !== entry.modified) {
+        response.body?.cancel().catch(() => {});
+        throw new Error("Original stream changed");
+      }
+      reader = response.body.getReader();
+      let received = 0;
+      while (true) {
+        if (signal.aborted) throw new Error("Stream aborted");
+        const next = await reader.read();
+        if (next.done) break;
+        if (next.value?.byteLength) {
+          received += next.value.byteLength;
+          if (received > expectedLen) throw new Error("Oversized original stream");
+          chunks.push(next.value);
+          wake();
+        }
+      }
+      if (received !== expectedLen) throw new Error("Incomplete original stream");
+      done = true;
+      wake();
+    } catch (err) {
+      error ||= err;
+      done = true;
+      wake();
+    } finally {
+      const active = reader;
+      reader = null;
+      active?.cancel().catch(() => {});
+      releaseUpstream();
+    }
+  })();
+
+  return {
+    async read() {
+      while (!chunks.length) {
+        if (error) throw error;
+        if (done) return null;
+        await new Promise(resolve => { waiter = resolve; });
+      }
+      return chunks.shift();
+    },
+    cancel,
+  };
+}
 
 self.addEventListener("fetch", event => {
   const request = event.request;
@@ -202,19 +370,21 @@ self.addEventListener("fetch", event => {
         end = Math.min(requestedEnd, Math.max(end, ranges[i].end));
     }
   }
+  const clientId = event.clientId || "default";
   event.respondWith((async () => {
     const cache = await openCache();
     const controller = new AbortController();
-    let cursor = start, reader = null, remaining = 0, closed = false;
+    let cursor = start, pump = null, closed = false;
     let untrack = () => {};
     const abort = () => {
       if (closed) return;
       closed = true;
       untrack();
       controller.abort();
-      reader?.cancel().catch(() => {});
+      pump?.cancel();
+      pump = null;
     };
-    untrack = trackStream(url.href, { abort, large: end - start + 1 > UPSTREAM_CHUNK });
+    untrack = trackStream(clientId, url.href, { abort, large: end - start + 1 > UPSTREAM_CHUNK });
     if (request.signal) {
       if (request.signal.aborted) abort();
       else request.signal.addEventListener("abort", abort, { once: true });
@@ -223,11 +393,10 @@ self.addEventListener("fetch", event => {
       async pull(output) {
         try {
           if (closed || controller.signal.aborted) { output.error(new Error("Stream aborted")); return; }
-          if (reader) {
-            const value = await reader.read();
-            if (!value.done) { cursor += value.value.byteLength; remaining -= value.value.byteLength; output.enqueue(value.value); return; }
-            reader = null;
-            if (remaining !== 0) throw new Error("Incomplete original stream");
+          if (pump) {
+            const value = await pump.read();
+            if (value) { cursor += value.byteLength; output.enqueue(value); return; }
+            pump = null;
           }
           if (cursor > end) { closed = true; untrack(); output.close(); return; }
           const chunk = ranges.find(range => range.start <= cursor && range.end >= cursor);
@@ -244,19 +413,12 @@ self.addEventListener("fetch", event => {
           }
           const next = ranges.find(range => range.start > cursor);
           const gapEnd = chunk ? Math.min(end, chunk.end) : next ? Math.min(end, next.start - 1) : end;
-          // Bound every upstream range fetch so abandoned streams never pin HTTP/1.1 sockets.
           const last = Math.min(gapEnd, cursor + UPSTREAM_CHUNK - 1);
-          const headers = new Headers(request.headers);
-          headers.set("Range", "bytes=" + cursor + "-" + last);
-          const response = await fetch(request.url, { headers, credentials: "same-origin", signal: controller.signal });
-          if (response.status !== 206 || response.headers.get("Content-Range") !== "bytes " + cursor + "-" + last + "/" + entry.total ||
-              (response.headers.get("Last-Modified") || "") !== entry.modified) throw new Error("Original stream changed");
-          reader = response.body.getReader();
-          remaining = last - cursor + 1;
-          const value = await reader.read();
-          if (value.done) throw new Error("Empty original stream");
-          cursor += value.value.byteLength; remaining -= value.value.byteLength;
-          output.enqueue(value.value);
+          pump = startUpstreamPump(request.url, request.headers, cursor, last, entry, controller.signal);
+          const value = await pump.read();
+          if (!value) throw new Error("Empty original stream");
+          cursor += value.byteLength;
+          output.enqueue(value);
         } catch (error) { abort(); output.error(error); }
       },
       cancel() { abort(); },

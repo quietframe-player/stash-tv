@@ -8,10 +8,15 @@ export function frameInsets(pixels, width, height) {
   if (lit < width * height * 0.03) return null;
   function edge(length, cross, vertical, reverse) {
     const limit = Math.floor(length * 0.4);
+    // Tolerate a few noisy compression pixels along an otherwise black letterbox bar.
+    const outlierBudget = Math.max(1, Math.floor(cross * 0.02));
     for (let distance = 0; distance <= limit; distance++) {
       const position = reverse ? length - distance - 1 : distance;
+      let nonBlack = 0;
       for (let other = 0; other < cross; other++) {
-        if (!black(vertical ? position : other, vertical ? other : position)) return distance;
+        if (!black(vertical ? position : other, vertical ? other : position)) {
+          if (++nonBlack > outlierBudget) return distance;
+        }
       }
     }
     return limit + 1;
@@ -22,7 +27,7 @@ export function frameInsets(pixels, width, height) {
   }
   const x = paired(edge(width, height, true, false), edge(width, height, true, true), width);
   const y = paired(edge(height, width, false, false), edge(height, width, false, true), height);
-  return x === null || y === null ? null : {x, y};
+  return x === null || y === null ? null : { x, y };
 }
 
 export function frameScale(insets, width, height, tileWidth, tileHeight) {
@@ -31,12 +36,68 @@ export function frameScale(insets, width, height, tileWidth, tileHeight) {
   return picture / full;
 }
 
+const layoutHandlers = new Map();
+let sharedResize = null;
+let sharedWindowBound = false;
+const readQueue = [];
+let readFrame = 0;
+
+function flushGeometry() {
+  for (const fn of layoutHandlers.values()) fn();
+}
+
+function pumpReadQueue() {
+  readFrame = 0;
+  const next = readQueue.shift();
+  if (next) next();
+  if (readQueue.length) readFrame = requestAnimationFrame(pumpReadQueue);
+}
+
+function enqueueRead(fn) {
+  if (!readQueue.includes(fn)) readQueue.push(fn);
+  if (!readFrame) readFrame = requestAnimationFrame(pumpReadQueue);
+}
+
+function registerLayout(node, fn) {
+  layoutHandlers.set(node, fn);
+  if (!sharedResize && typeof ResizeObserver === "function") {
+    sharedResize = new ResizeObserver((entries) => {
+      for (const entry of entries) layoutHandlers.get(entry.target)?.();
+    });
+  }
+  sharedResize?.observe(node);
+  if (!sharedWindowBound) {
+    sharedWindowBound = true;
+    window.addEventListener("resize", flushGeometry);
+    document.addEventListener("fullscreenchange", flushGeometry);
+    document.addEventListener("webkitfullscreenchange", flushGeometry);
+  }
+}
+
+function unregisterLayout(node) {
+  layoutHandlers.delete(node);
+  sharedResize?.unobserve(node);
+  if (!layoutHandlers.size) {
+    sharedResize?.disconnect();
+    sharedResize = null;
+    if (sharedWindowBound) {
+      sharedWindowBound = false;
+      window.removeEventListener("resize", flushGeometry);
+      document.removeEventListener("fullscreenchange", flushGeometry);
+      document.removeEventListener("webkitfullscreenchange", flushGeometry);
+    }
+  }
+}
+
 export function mountFrameFill(node, video) {
   const canvas = document.createElement("canvas");
   canvas.width = 160; canvas.height = 90;
-  const context = canvas.getContext("2d", {willReadFrequently:true});
-  let source = "", samples = 0, attempts = 0, sampledAt = -Infinity, insets = null, width = 0, height = 0;
-  let scheduled = 0, watchingTime = false, disposed = false;
+  const context = canvas.getContext("2d", { willReadFrequently: true });
+  let source = "", samples = 0, zeroSamples = 0, attempts = 0, sampledAt = -Infinity, insets = null, width = 0, height = 0;
+  let watchingTime = false, disposed = false;
+
+  const isDuoContain = () => !!node.closest('[data-layout="2"][data-duo-fit="contain"]');
+
   function clearScale() {
     node.style.removeProperty("--frame-scale");
     delete node.dataset.frameScaled;
@@ -51,9 +112,17 @@ export function mountFrameFill(node, video) {
     watchingTime = true;
     video.addEventListener("timeupdate", schedule);
   }
+  function resetSource(nextSource) {
+    source = nextSource;
+    samples = zeroSamples = attempts = 0;
+    sampledAt = -Infinity;
+    insets = null;
+    clearScale();
+    startTime();
+  }
   function geometry() {
-    if (!insets || !width || !height || node.closest('[data-duo-fit="contain"]')) {
-      if (!insets) clearScale();
+    if (disposed || !insets || !width || !height || isDuoContain()) {
+      clearScale();
       return;
     }
     const tileWidth = node.clientWidth, tileHeight = node.clientHeight;
@@ -66,16 +135,9 @@ export function mountFrameFill(node, video) {
   }
   function capture() {
     if (disposed || video.readyState < 2 || video.seeking || !video.videoWidth || !video.currentSrc) return;
-    if (node.closest('[data-duo-fit="contain"]')) return;
-    if (source !== video.currentSrc) {
-      source = video.currentSrc;
-      samples = attempts = 0;
-      sampledAt = -Infinity;
-      insets = null;
-      clearScale();
-      startTime();
-    }
-    if (samples >= 3 || attempts >= 12) { stopTime(); return; }
+    if (source !== video.currentSrc) resetSource(video.currentSrc);
+    if (isDuoContain()) return;
+    if (samples >= 3 || zeroSamples >= 2 || attempts >= 12) { stopTime(); return; }
     if (Math.abs(video.currentTime - sampledAt) < 0.15) return;
     sampledAt = video.currentTime;
     attempts++;
@@ -90,41 +152,39 @@ export function mountFrameFill(node, video) {
       return;
     }
     if (!result) { if (attempts >= 12) stopTime(); return; }
-    insets = insets ? {x:Math.min(insets.x,result.x),y:Math.min(insets.y,result.y)} : result;
+    insets = insets ? { x: Math.min(insets.x, result.x), y: Math.min(insets.y, result.y) } : result;
     width = video.videoWidth; height = video.videoHeight;
-    // Insets only shrink via min(); an unletterboxed frame means no crop will ever be needed.
-    samples = insets.x === 0 && insets.y === 0 ? 3 : samples + 1;
+    // Insets only shrink via min(); an unpadded frame clears any crop immediately so
+    // full-bleed content is never clipped, while per-line outlier tolerance absorbs noise.
+    if (insets.x === 0 && insets.y === 0) {
+      zeroSamples++;
+      samples = 3;
+    } else samples++;
     if (samples >= 3 || attempts >= 12) stopTime();
     geometry();
   }
   function schedule() {
-    if (scheduled || disposed) return;
-    scheduled = requestAnimationFrame(() => {
-      scheduled = 0;
-      capture();
-    });
+    if (disposed) return;
+    enqueueRead(capture);
   }
   const events = ["loadeddata", "seeked", "playing"];
   events.forEach(event => video.addEventListener(event, schedule));
   startTime();
-  const resize = typeof ResizeObserver === "function" ? new ResizeObserver(geometry) : null;
-  resize?.observe(node);
-  window.addEventListener("resize", geometry);
-  document.addEventListener("fullscreenchange", geometry);
-  document.addEventListener("webkitfullscreenchange", geometry);
+  registerLayout(node, geometry);
   schedule();
   return {
-    refresh() { schedule(); geometry(); },
+    refresh() {
+      if (video.currentSrc && source !== video.currentSrc) resetSource(video.currentSrc);
+      schedule();
+      geometry();
+    },
     dispose() {
       disposed = true;
-      cancelAnimationFrame(scheduled);
-      scheduled = 0;
+      const idx = readQueue.indexOf(capture);
+      if (idx >= 0) readQueue.splice(idx, 1);
       stopTime();
       events.forEach(event => video.removeEventListener(event, schedule));
-      resize?.disconnect();
-      window.removeEventListener("resize", geometry);
-      document.removeEventListener("fullscreenchange", geometry);
-      document.removeEventListener("webkitfullscreenchange", geometry);
+      unregisterLayout(node);
       clearScale();
     },
   };

@@ -328,3 +328,29 @@ test("truncated WebM duration recovers to the same-resolution MP4 only", () => {
   expect(truncatedWebmFallback(sources, 2, 30, 52, 3)).toBe(-1);
   expect(truncatedWebmFallback(sources.slice(0, 2), 0, 30, 52, 3)).toBe(-1);
 });
+
+test("single-mode random bounds history without dropping unique scenes", () => {
+  let queue = makeQueue([{ id: "9" }, { id: "3" }, { id: "47" }], "3");
+  for (let i = 0; i < 400; i++) {
+    const prev = queue.ids[queue.index];
+    queue = randomQueue(queue, (i % 2) * 0.6);
+    expect(advanceQueue(queue, -1).ids[advanceQueue(queue, -1).index]).toBe(prev);
+  }
+  expect(queue.ids.length).toBeLessThanOrEqual(103);
+  expect(new Set(queue.ids)).toEqual(new Set(["9", "3", "47"]));
+});
+
+test("YouTube-compatible playback shortcuts map without disturbing existing controls", () => {
+  expect(remoteAction({ key: "k" })).toBe("toggle");
+  expect(remoteAction({ key: "m" })).toBe("mute");
+  expect(remoteAction({ key: "j" })).toBe("backward");
+  expect(remoteAction({ key: "l" })).toBe("forward");
+  expect(remoteAction({ key: "i" })).toBe("pip");
+  expect(remoteAction({ key: "," })).toBe("frame-back");
+  expect(remoteAction({ key: "." })).toBe("frame-forward");
+  expect(remoteAction({ key: "<" })).toBe("rate-down");
+  expect(remoteAction({ key: ">" })).toBe("rate-up");
+  expect(remoteAction({ key: ",", shiftKey: true })).toBe("rate-down");
+  expect(remoteAction({ key: ".", shiftKey: true })).toBe("rate-up");
+  expect(remoteAction({ key: "m", ctrlKey: true })).toBeNull();
+});

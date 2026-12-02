@@ -63,6 +63,7 @@ export function createMultiview(options) {
   let primaryFill = null;
   let queue = null;
   let seekFrame = 0;
+  let seekTicking = false;
   const seekers = [];
   const stopWatchingSeek = [];
   const oneSoundtrack = singleSoundtrack(navigator.userAgent, navigator.platform, navigator.maxTouchPoints);
@@ -81,7 +82,10 @@ export function createMultiview(options) {
     setPlaying(value);
   }
   function toggleAll() {
-    groupPlaying([options.primaryController.video, ...slots.map(slot => slot.video)].every(video => video.paused));
+    const anyIntent = Boolean(options.primaryController.wantsPlay?.()) ||
+      slots.some(slot => slot.wantsPlay && slot.phase !== "error");
+    const allPaused = [options.primaryController.video, ...slots.map(slot => slot.video)].every(video => video.paused);
+    groupPlaying(allPaused && !anyIntent);
   }
   function open(snapshot) {
     options.closeSeekPanel();
@@ -98,18 +102,23 @@ export function createMultiview(options) {
     queue = randomGrid(queue);
     open(queue.history[queue.cursor]);
   }
+  function slotDuration(slot) {
+    if (!slot.scene) return 0;
+    const stream = slot.scene.sources[slot.index];
+    const fileDuration = Number(slot.scene.files[0]?.duration) || 0;
+    const mediaDuration = stream && !stream.offset && Number.isFinite(slot.video.duration) && slot.video.duration > 0
+      ? slot.video.duration : 0;
+    return fileDuration && mediaDuration ? Math.min(fileDuration, mediaDuration) : (fileDuration || mediaDuration);
+  }
   function position(slot) {
     if (slot.resume) return slot.resume;
     if (slot.video.seeking && slot.pendingSeek !== null) return slot.pendingSeek;
     return slot.video.currentTime + slot.offset;
   }
   function seekSlot(slot, seconds) {
-    if (!slot.scene) return;
+    if (!slot.scene) return null;
     const stream = slot.scene.sources[slot.index];
-    const fileDuration = Number(slot.scene.files[0]?.duration) || 0;
-    const mediaDuration = !stream.offset && Number.isFinite(slot.video.duration) && slot.video.duration > 0
-      ? slot.video.duration : 0;
-    const duration = fileDuration && mediaDuration ? Math.min(fileDuration, mediaDuration) : (fileDuration || mediaDuration);
+    const duration = slotDuration(slot);
     const target = Math.max(0, Math.min(seconds, Math.max(0, duration - 0.1)));
     const relative = target - slot.offset;
     const buffered = [slot.video.buffered, slot.video.seekable].every(ranges => {
@@ -122,9 +131,11 @@ export function createMultiview(options) {
       slot.pendingSeek = target;
       void slot.playback.seek(relative);
     }
+    return target;
   }
 
   function closeSeek() {
+    seekTicking = false;
     cancelAnimationFrame(seekFrame); seekFrame = 0;
     for (const unsubscribe of stopWatchingSeek.splice(0)) unsubscribe();
     seekers.forEach(row => row.cancel());
@@ -136,12 +147,20 @@ export function createMultiview(options) {
     options.seekRows.textContent = "";
   }
 
+  function tickSeek() {
+    seekFrame = 0;
+    if (!seekTicking || options.seekPanel.hidden || document.hidden) return;
+    let anyPlaying = false;
+    for (const row of seekers) {
+      row.render();
+      if (!row.controller.video.paused && !row.controller.video.ended) anyPlaying = true;
+    }
+    if (anyPlaying) seekFrame = requestAnimationFrame(tickSeek);
+  }
+
   function scheduleSeek() {
     if (seekFrame || options.seekPanel.hidden) return;
-    seekFrame = requestAnimationFrame(() => {
-      seekFrame = 0;
-      if (!options.seekPanel.hidden) seekers.forEach(row => row.render());
-    });
+    seekFrame = requestAnimationFrame(tickSeek);
   }
 
   function mountSeek(controller, index) {
@@ -164,27 +183,48 @@ export function createMultiview(options) {
     details.append(label, range); node.append(frame, details);
     options.seekRows.appendChild(node);
     let pointer = null, pending = null, thumbnailAt = -1, thumbnailSource = "";
+    let lastProgress = "", lastBuffered = "", dragState = null;
     const row = {
       range, controller,
+      clearPending() { pending = null; },
       render() {
         const duration = controller.duration();
-        const position = controller.position();
+        const pos = controller.position();
         if (range.disabled !== !duration) range.disabled = !duration;
         const max = String(duration || 1);
         if (range.max !== max) range.max = max;
-        if (pending !== null && !controller.video.seeking && Math.abs(position - pending) < 0.3) pending = null;
-        const value = String(Math.round((pending ?? position) * 10) / 10);
+        if (pending !== null && !controller.video.seeking && Math.abs(pos - pending) < 0.3) pending = null;
+        const value = String(Math.round((pending ?? pos) * 10) / 10);
         if (pointer === null && range.value !== value) range.value = value;
         const seconds = Number(range.value);
-        const progress = 100 * seconds / (duration || 1) + "%";
-        if (range.style.getPropertyValue("--progress") !== progress) range.style.setProperty("--progress", progress);
+        const pct = Math.max(0, Math.min(100, 100 * seconds / (duration || 1)));
+        const progress = pct + "%";
+        if (lastProgress !== progress) {
+          lastProgress = progress;
+          range.style.setProperty("--progress", progress);
+        }
+        let bufPct = pct;
+        const video = controller.video;
+        if (duration && video.readyState >= 1) {
+          const now = Math.max(0, Number(video.currentTime) || 0);
+          const offset = controller.offset ? controller.offset() : 0;
+          const ranges = video.buffered;
+          for (let i = 0; i < ranges.length; i++) {
+            if (ranges.start(i) <= now + 0.5 && ranges.end(i) > now)
+              bufPct = Math.max(bufPct, Math.min(100, ((ranges.end(i) + offset) / duration) * 100));
+          }
+        }
+        const buffered = bufPct + "%";
+        if (lastBuffered !== buffered) {
+          lastBuffered = buffered;
+          range.style.setProperty("--buffered", buffered);
+        }
         const text = options.timeLabel(seconds) + " / " + options.timeLabel(duration);
         if (time.textContent !== text) {
           time.textContent = text;
           range.setAttribute("aria-valuetext", text);
         }
-        const at = Math.floor(position / 3);
-        const video = controller.video;
+        const at = Math.floor(pos / 3);
         if ((at !== thumbnailAt || video.currentSrc !== thumbnailSource) &&
             video.readyState >= 2 && !video.seeking && video.videoWidth) {
           context.drawImage(video, 0, 0, 96, 54);
@@ -193,39 +233,72 @@ export function createMultiview(options) {
         }
       },
       cancel() {
-        const id = pointer; pointer = null; pending = null;
+        const id = pointer; pointer = null; pending = null; dragState = null;
         delete range.dataset.scrubbing;
         if (id !== null && range.hasPointerCapture(id)) range.releasePointerCapture(id);
       },
     };
     function move(event) {
-      const bounds = range.getBoundingClientRect();
+      const bounds = dragState ? dragState.bounds : range.getBoundingClientRect();
       const rotated = !!options.rotated?.();
       const axis = rotated ? event.clientY - bounds.top : event.clientX - bounds.left;
-      const span = rotated ? bounds.height : bounds.width;
-      const fraction = Math.max(0, Math.min(1, (axis - 6) / Math.max(1, span - 12)));
-      range.value = String(Math.round(fraction * Number(range.max) * 10) / 10);
+      const span = Math.max(1, (rotated ? bounds.height : bounds.width) - 12);
+      const perp = rotated
+        ? Math.abs(event.clientX - (bounds.left + bounds.width / 2))
+        : Math.abs(event.clientY - (bounds.top + bounds.height / 2));
+      const max = Number(range.max);
+      let nextSeconds;
+      if (dragState && perp > 44) {
+        const factor = perp > 170 ? 0.1 : perp > 100 ? 0.25 : 0.5;
+        const delta = ((axis - dragState.prevAxis) / span) * max * factor;
+        dragState.value = Math.max(0, Math.min(max, dragState.value + delta));
+        nextSeconds = Math.round(dragState.value * 10) / 10;
+      } else {
+        const fraction = Math.max(0, Math.min(1, (axis - 6) / span));
+        nextSeconds = Math.round(fraction * max * 10) / 10;
+        if (dragState) dragState.value = nextSeconds;
+      }
+      if (dragState) dragState.prevAxis = axis;
+      range.value = String(nextSeconds);
       row.render();
     }
     function commit() {
-      pending = Number(range.value);
-      controller.seek(pending);
+      const target = controller.seek(Number(range.value));
+      pending = target ?? null;
       row.render();
     }
-    range.addEventListener("pointerdown", event => {
-      if (!event.isPrimary || range.disabled || event.pointerType === "mouse" && event.button !== 0) return;
-      event.preventDefault(); row.cancel(); pointer = event.pointerId;
-      range.dataset.scrubbing = "true";
-      range.setPointerCapture(pointer); move(event); options.showControls();
-    });
-    range.addEventListener("pointermove", event => { if (event.pointerId === pointer) move(event); });
-    range.addEventListener("pointerup", event => {
+    function onDocMove(event) { if (event.pointerId === pointer) move(event); }
+    function onDocUp(event) {
       if (event.pointerId !== pointer) return;
       event.preventDefault(); move(event);
-      const id = pointer; pointer = null;
+      const id = pointer; pointer = null; dragState = null;
+      document.removeEventListener("pointermove", onDocMove);
+      document.removeEventListener("pointerup", onDocUp);
       delete range.dataset.scrubbing;
       commit();
       if (range.hasPointerCapture(id)) range.releasePointerCapture(id);
+    }
+    const baseCancel = row.cancel;
+    row.cancel = () => {
+      document.removeEventListener("pointermove", onDocMove);
+      document.removeEventListener("pointerup", onDocUp);
+      baseCancel();
+    };
+    range.addEventListener("pointerdown", event => {
+      if (!event.isPrimary || range.disabled || event.pointerType === "mouse" && event.button !== 0) return;
+      event.preventDefault(); row.cancel(); pointer = event.pointerId;
+      const bounds = range.getBoundingClientRect();
+      const rotated = !!options.rotated?.();
+      dragState = {
+        bounds,
+        prevAxis: rotated ? event.clientY - bounds.top : event.clientX - bounds.left,
+        value: Number(range.value),
+      };
+      range.dataset.scrubbing = "true";
+      try { range.setPointerCapture(pointer); } catch {}
+      document.addEventListener("pointermove", onDocMove);
+      document.addEventListener("pointerup", onDocUp);
+      move(event); options.showControls();
     });
     for (const type of ["pointercancel", "lostpointercapture"]) range.addEventListener(type, event => {
       if (event.pointerId === pointer) { row.cancel(); row.render(); }
@@ -240,17 +313,21 @@ export function createMultiview(options) {
 
   function openSeek(focus) {
     closeSeek();
-    const frameEvents = ["loadeddata", "canplay"];
+    seekTicking = true;
+    const frameEvents = ["loadeddata", "canplay", "playing", "pause", "progress", "timeupdate", "durationchange"];
+    const settleEvents = ["seeked", "error", "emptied"];
     for (const row of seekers) {
-      const { playback, video } = row.controller;
-      const unsubscribe = playback.subscribe(scheduleSeek);
+      const { video } = row.controller;
+      const onSettle = () => { row.clearPending(); scheduleSeek(); };
       frameEvents.forEach(type => video.addEventListener(type, scheduleSeek));
+      settleEvents.forEach(type => video.addEventListener(type, onSettle));
       stopWatchingSeek.push(() => {
-        unsubscribe();
         frameEvents.forEach(type => video.removeEventListener(type, scheduleSeek));
+        settleEvents.forEach(type => video.removeEventListener(type, onSettle));
       });
       row.render();
     }
+    scheduleSeek();
     if (focus) seekers[0]?.range.focus();
   }
 
@@ -264,8 +341,24 @@ export function createMultiview(options) {
     options.save(slot.scene, resume, duration, keepalive);
   }
 
+  function clearTimer(slot) {
+    if (slot.timer) clearTimeout(slot.timer);
+    slot.timer = 0;
+  }
+
+  function armTimer(slot) {
+    if (slot.timer) return;
+    const generation = slot.generation;
+    slot.timer = setTimeout(() => {
+      slot.timer = 0;
+      if (generation === slot.generation && slot.phase === "loading") fail(slot, "Retry video");
+    }, 20000);
+  }
+
   function play(slot) {
-    if (!slot.wantsPlay || suspended || !slot.scene || slot.resume || slot.phase === "error" || !slot.video.paused) return;
+    if (!slot.wantsPlay || suspended || !slot.scene || slot.phase === "error") return;
+    if (slot.phase === "loading" || slot.resume || slot.video.seeking) armTimer(slot);
+    if (slot.resume || !slot.video.paused) return;
     const generation = slot.generation;
     slot.playback.play().then(() => {
       if (generation !== slot.generation || !slot.wantsPlay || suspended) slot.playback.pause();
@@ -276,7 +369,7 @@ export function createMultiview(options) {
   }
 
   function fail(slot, label, playOnly = false) {
-    clearTimeout(slot.timer);
+    clearTimer(slot);
     slot.pendingSeek = null;
     slot.phase = "error";
     slot.node.dataset.phase = "error";
@@ -289,8 +382,12 @@ export function createMultiview(options) {
 
   function retrySlot(slot) {
     if (!slot.scene) load(slot, slot.id);
-    else if (slot.retry.dataset.action === "play") { slot.phase = "ready"; slot.retry.hidden = true; play(slot); }
-    else source(slot, slot.index, slot.video.currentTime + slot.offset || slot.resume);
+    else if (slot.retry.dataset.action === "play") {
+      slot.phase = "ready";
+      slot.node.dataset.phase = "ready";
+      slot.retry.hidden = true;
+      play(slot);
+    } else source(slot, slot.index, slot.video.currentTime + slot.offset || slot.resume);
   }
 
   function cancelFrame(slot) {
@@ -321,7 +418,7 @@ export function createMultiview(options) {
   function source(slot, index, seconds) {
     ++slot.generation;
     cancelFrame(slot);
-    clearTimeout(slot.timer);
+    clearTimer(slot);
     slot.index = index;
     slot.pendingSeek = null;
     const stream = slot.scene.sources[index];
@@ -338,11 +435,9 @@ export function createMultiview(options) {
     slot.playback.pause();
     slot.video.src = slot.url;
     slot.video.load();
+    if (rate !== 1) slot.playback.setPlaybackRate(rate);
     options.changed();
-    const generation = slot.generation;
-    slot.timer = setTimeout(() => {
-      if (generation === slot.generation && slot.phase === "loading") fail(slot, "Retry video");
-    }, 20000);
+    armTimer(slot);
   }
 
   async function load(slot, id) {
@@ -355,7 +450,7 @@ export function createMultiview(options) {
     }
     const generation = ++slot.generation;
     cancelFrame(slot);
-    clearTimeout(slot.timer);
+    clearTimer(slot);
     slot.id = id;
     slot.scene = null;
     slot.pendingSeek = null;
@@ -363,6 +458,7 @@ export function createMultiview(options) {
     slot.playedAt = 0;
     slot.url = "";
     slot.phase = "loading";
+    slot.waitingAt = 0;
     slot.node.dataset.scene = id;
     slot.node.dataset.phase = "loading";
     slot.node.dataset.decoded = "false";
@@ -370,18 +466,20 @@ export function createMultiview(options) {
     slot.playback.pause();
     slot.video.removeAttribute("src");
     slot.video.load();
+    options.changed();
     try {
       const scene = await options.getScene(id);
       if (generation !== slot.generation) return;
       if (!scene.sources.length) throw new Error("No playable stream");
       slot.scene = scene;
+      source(slot, 0, options.checkpoint(scene));
+      const sourceGeneration = slot.generation;
       options.getStill(id).then(frame => {
-        if (frame && generation === slot.generation && slot.node.dataset.decoded !== "true") {
+        if (frame && sourceGeneration === slot.generation && slot.node.dataset.decoded !== "true") {
           options.drawStill(slot.cover, frame, undefined, 640);
           slot.cover.hidden = false;
         }
       });
-      source(slot, 0, options.checkpoint(scene));
     } catch {
       if (generation === slot.generation) fail(slot, "Retry video");
     }
@@ -419,9 +517,14 @@ export function createMultiview(options) {
     node.append(video, cover, loader, retry);
     options.root.appendChild(node);
     const slot = { node, video, playback, cover, retry, id: "", scene: null, index: 0, generation: 0,
-      wantsPlay: defaultPlaying, fill: mountFrameFill(node,video), pendingSeek: null,
+      wantsPlay: defaultPlaying, fill: mountFrameFill(node, video), pendingSeek: null,
       offset: 0, resume: 0, url: "", phase: "loading", waitingAt: 0, counted: false, playedAt: 0, timer: 0, frame: 0 };
-    retry.onclick = () => groupPlaying(true);
+    retry.onclick = event => {
+      event.stopPropagation();
+      slot.wantsPlay = true;
+      retrySlot(slot);
+      options.changed();
+    };
     video.addEventListener("loadedmetadata", () => {
       if (slot.scene && video.currentSrc === slot.url && slot.resume) {
         void playback.seek(slot.resume);
@@ -430,8 +533,9 @@ export function createMultiview(options) {
     });
     for (const event of ["canplay", "seeked"]) video.addEventListener(event, () => {
       if (!slot.scene || video.currentSrc !== slot.url || slot.resume || video.seeking || video.readyState < 2) return;
-      clearTimeout(slot.timer);
+      clearTimer(slot);
       slot.pendingSeek = null;
+      slot.waitingAt = 0;
       slot.phase = "ready";
       slot.node.dataset.phase = "ready";
       slot.retry.hidden = true;
@@ -444,11 +548,13 @@ export function createMultiview(options) {
       slot.phase = "loading";
       slot.waitingAt = video.currentTime;
       slot.node.dataset.phase = "loading";
+      if (slot.wantsPlay || video.seeking) armTimer(slot);
       options.changed();
     });
     function onPlaying() {
       if (!slot.scene || video.currentSrc !== slot.url) return;
-      clearTimeout(slot.timer);
+      clearTimer(slot);
+      slot.waitingAt = 0;
       slot.phase = "playing";
       slot.node.dataset.phase = "playing";
       slot.retry.hidden = true;
@@ -463,7 +569,11 @@ export function createMultiview(options) {
           video.ended || video.seeking || video.readyState < 2 || video.currentTime <= slot.waitingAt) return;
       onPlaying();
     });
-    video.addEventListener("pause", () => { save(slot); options.changed(); });
+    video.addEventListener("pause", () => {
+      if (!slot.wantsPlay) clearTimer(slot);
+      save(slot);
+      options.changed();
+    });
     function recover() {
       if (!slot.scene || video.currentSrc !== slot.url || slot.phase === "error") return false;
       const next = options.truncatedWebmFallback(slot.scene.sources, slot.index, slot.offset,
@@ -489,7 +599,7 @@ export function createMultiview(options) {
     slot.fill.dispose();
     ++slot.generation;
     cancelFrame(slot);
-    clearTimeout(slot.timer);
+    clearTimer(slot);
     slot.scene = null;
     slot.pendingSeek = null;
     slot.cover.width = slot.cover.height = 0;
@@ -507,12 +617,18 @@ export function createMultiview(options) {
       if (value && !suspended) {
         if (slot.phase === "error") retrySlot(slot);
         else play(slot);
-      } else { slot.playback.pause(); present(slot); }
+      } else {
+        clearTimer(slot);
+        slot.playback.pause();
+        present(slot);
+      }
     });
     options.changed();
   }
 
-  const progress = setInterval(() => slots.forEach(slot => save(slot)), 15000);
+  const progress = setInterval(() => {
+    if (!document.hidden) slots.forEach(slot => save(slot));
+  }, 15000);
   return {
     toggleAll, navigate, random,
     controllerAt(x, y) {
@@ -532,8 +648,10 @@ export function createMultiview(options) {
       if (count > 1) {
         seekers.push(mountSeek(options.primaryController, 0));
         slots.forEach((slot, index) => seekers.push(mountSeek({
-          node: slot.node, video: slot.video, playback: slot.playback, position: () => position(slot),
-          duration: () => Number(slot.scene?.files[0]?.duration) || 0,
+          node: slot.node, video: slot.video, playback: slot.playback,
+          position: () => position(slot),
+          offset: () => slot.offset,
+          duration: () => slotDuration(slot),
           seek: seconds => seekSlot(slot, seconds),
         }, index + 1)));
       }
@@ -548,9 +666,9 @@ export function createMultiview(options) {
     },
     setPlaying,
     seekBy(delta) { slots.forEach(slot => seekSlot(slot, position(slot) + delta)); },
-    seekFraction(fraction) { slots.forEach(slot => seekSlot(slot, fraction * (Number(slot.scene?.files[0]?.duration) || 0))); },
+    seekFraction(fraction) { slots.forEach(slot => seekSlot(slot, fraction * slotDuration(slot))); },
     setAudio(volume, muted) {
-      audio = {volume, muted};
+      audio = { volume, muted };
       slots.forEach(slot => applyAudio(slot.playback));
     },
     setRate(value) { rate = value; slots.forEach(slot => slot.playback.setPlaybackRate(value)); },

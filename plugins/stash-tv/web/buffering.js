@@ -15,27 +15,42 @@ export async function createBuffer(onPrepared, onStatus) {
   const preparationURL = new URL("./prepare-worker.js", import.meta.url);
   preparationURL.search = new URL(import.meta.url).search;
   const worker = new Worker(preparationURL, { type: "module" });
-  let plan = [], paused = true, active = null, token = 0, disposed = false;
+  let plan = [], paused = true, active = null, token = 0, retainToken = 0, retaining = false, disposed = false;
   const done = new Map();
   const skipped = new Set();
   const identity = item => item.url + "/" + item.signature + "/" + item.seconds;
   function retained(stats) {
-    const kept = new Set(stats.retained.map(item => item.signature + "/" + item.seconds));
-    for (const item of plan) if (!kept.has(item.signature + "/" + item.seconds)) done.delete(identity(item));
+    const keptByIndex = new Map();
+    for (const entry of stats.retained || []) {
+      if (Number.isInteger(entry.urlIndex) && entry.urlIndex >= 0) {
+        keptByIndex.set(entry.urlIndex, entry);
+      }
+    }
+    for (let i = 0; i < plan.length; i++) {
+      const item = plan[i];
+      const match = keptByIndex.get(i);
+      const valid = match && match.signature === item.signature && match.seconds === item.seconds;
+      if (!valid) done.delete(identity(item));
+      else if ((!item.decodeFrame || item.hasStill) && !done.has(identity(item))) {
+        done.set(identity(item), Number.isFinite(match.stored) ? match.stored : Date.now());
+      }
+    }
   }
   function request(message, transfer = []) {
     return new Promise((resolve, reject) => {
+      const controller = navigator.serviceWorker.controller;
+      if (!controller) { reject(new Error("Media worker unavailable")); return; }
       const channel = new MessageChannel();
       const timer = setTimeout(() => { channel.port1.close(); reject(new Error("Media cache unavailable")); }, 15000);
       channel.port1.onmessage = event => {
         clearTimeout(timer); channel.port1.close();
         if (event.data.error) reject(new Error(event.data.error)); else resolve(event.data.result);
       };
-      navigator.serviceWorker.controller.postMessage(message, [channel.port2, ...transfer]);
+      controller.postMessage(message, [channel.port2, ...transfer]);
     });
   }
   function run() {
-    if (paused || active || disposed) return;
+    if (paused || retaining || active || disposed) return;
     const item = plan.find(item => !item.current && Date.now() - (done.get(identity(item)) || 0) > 9 * 60 * 1000 && !skipped.has(identity(item)));
     if (!item) return;
     active = { item, token: ++token };
@@ -83,10 +98,22 @@ export async function createBuffer(onPrepared, onStatus) {
       for (const key of done.keys()) if (!wanted.has(key)) done.delete(key);
       for (const key of skipped) if (!wanted.has(key)) skipped.delete(key);
       if (active && !wanted.has(identity(active.item))) worker.postMessage({ type: "cancel" });
-      request({ type: "retain", urls: items.map(item => item.url), activeUrls: items.filter(item => item.current).map(item => item.url) }).then(stats => {
-        retained(stats); run();
-      }).catch(() => {});
-      run();
+      const seq = ++retainToken;
+      retaining = true;
+      request({
+        type: "retain",
+        urls: items.map(item => item.url),
+        activeUrls: items.filter(item => item.current).map(item => item.url),
+      }).then(stats => {
+        if (seq !== retainToken) return;
+        retaining = false;
+        retained(stats);
+        run();
+      }).catch(() => {
+        if (seq !== retainToken) return;
+        retaining = false;
+        run();
+      });
     },
     keepActive(urls) {
       navigator.serviceWorker.controller?.postMessage({ type: "active", urls });
@@ -96,6 +123,10 @@ export async function createBuffer(onPrepared, onStatus) {
       if (paused && active) worker.postMessage({ type: "cancel" });
       if (!paused) run();
     },
-    dispose() { disposed = true; navigator.serviceWorker.controller?.postMessage({ type: "active", urls: [] }); worker.terminate(); },
+    dispose() {
+      disposed = true;
+      navigator.serviceWorker.controller?.postMessage({ type: "active", urls: [], close: true });
+      worker.terminate();
+    },
   };
 }

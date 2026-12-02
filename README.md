@@ -97,7 +97,7 @@ multiview notifies the host to expand the player viewport.
 | R / LG Green | Random video |
 | Delete | Permanently delete, when enabled |
 
-Preview images use Stash's generated sprites. They are interval samples, marked `≈`,
+Preview images use Stash's generated sprites with the exact seek target time shown alongside any marker label,
 not frame-accurate predictions. After seeking, the preview can show the decoded frame.
 The active preview sprite prepares after the video is ready. A compact time label
 appears while images load or when a sprite is unavailable.
