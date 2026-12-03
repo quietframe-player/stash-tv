@@ -578,7 +578,7 @@ button {
   width: 44px;
   height: 44px;
   padding: 10px;
-  transition: background-color 120ms var(--ease-out), transform 100ms var(--ease-out);
+  transition: background-color 120ms var(--ease-out);
 }
 .icon {
   flex: none;
@@ -681,9 +681,8 @@ button.pressed {
   background: #ffffff28;
   transition-duration: 0ms;
 }
-nav button:active,
-nav button.pressed {
-  transform: scale(0.93);
+.more-speed button:active {
+  transform: scale(0.95);
 }
 button::-moz-focus-inner {
   border: 0;
@@ -1232,7 +1231,7 @@ nav { gap: 8px; }
 }
 @media (prefers-reduced-motion: reduce) {
   #player.idle .chrome { transform: none; }
-  nav button:active, nav button.pressed { transform: none; }
+  .more-speed button:active { transform: none; }
   #more-panel, #volume-panel, #grid-seek-panel {
     transition: opacity 120ms ease;
     @starting-style { opacity: 0; transform: none; }
