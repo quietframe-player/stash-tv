@@ -215,7 +215,7 @@ export function createMultiview(options) {
         const value = String(Math.round((pending ?? pos) * 10) / 10);
         if (pointer === null && range.value !== value) range.value = value;
         const seconds = Number(range.value);
-        const pct = Math.max(0, Math.min(100, 100 * seconds / (duration || 1)));
+        const pct = Math.round(Math.max(0, Math.min(100, 100 * seconds / (duration || 1))) * 100) / 100;
         const progress = pct + "%";
         if (lastProgress !== progress) {
           lastProgress = progress;
@@ -232,7 +232,7 @@ export function createMultiview(options) {
               bufPct = Math.max(bufPct, Math.min(100, ((ranges.end(i) + offset) / duration) * 100));
           }
         }
-        const buffered = bufPct + "%";
+        const buffered = Math.round(bufPct * 100) / 100 + "%";
         if (lastBuffered !== buffered) {
           lastBuffered = buffered;
           range.style.setProperty("--buffered", buffered);

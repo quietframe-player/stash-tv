@@ -97,6 +97,10 @@ body,
   border: 1px solid #ffffff1c;
   backdrop-filter: blur(12px);
   -webkit-backdrop-filter: blur(12px);
+  transition: background-color 120ms var(--ease-out), transform 120ms var(--ease-out);
+}
+.extra-view .tile-retry:active {
+  transform: translate(-50%, -50%) scale(0.95);
 }
 .tile-retry .icon-rotate-ccw { display: block; }
 .extra-view .tile-loading {
@@ -240,6 +244,8 @@ body,
   pointer-events: none;
   animation: center-pop 150ms var(--ease-out);
 }
+#action-feedback.osd-a { animation: center-pop 150ms var(--ease-out); }
+#action-feedback.osd-b { animation: center-pop-alt 150ms var(--ease-out); }
 #action-feedback .icon { display: none; }
 #action-feedback .icon-osd-play { margin-left: 2px; }
 #action-feedback[data-kind="play"] .icon-osd-play,
@@ -321,6 +327,11 @@ footer {
   text-align: center;
   z-index: 2;
   will-change: transform;
+  opacity: 1;
+  transition: opacity 110ms var(--ease-out);
+  @starting-style {
+    opacity: 0;
+  }
 }
 .preview-meta {
   display: flex;
@@ -643,6 +654,16 @@ button {
     transform: translate(-50%, -50%) scale(1);
   }
 }
+@keyframes center-pop-alt {
+  from {
+    opacity: 0;
+    transform: translate(-50%, -50%) scale(0.94);
+  }
+  to {
+    opacity: 1;
+    transform: translate(-50%, -50%) scale(1);
+  }
+}
 @media (prefers-reduced-motion: reduce) {
   .icon-loader-circle {
     animation: none;
@@ -652,6 +673,8 @@ button {
   }
   #play-prompt,
   #action-feedback,
+  #action-feedback.osd-a,
+  #action-feedback.osd-b,
   #key-seek-feedback {
     animation: spinner-in 120ms ease;
   }
@@ -723,6 +746,7 @@ select {
 #player.idle .chrome {
   opacity: 0;
   transform: translateY(4px);
+  transition-duration: 240ms;
 }
 #player.idle .chrome * {
   pointer-events: none;
@@ -737,7 +761,7 @@ select {
   position: absolute;
   top: max(16px, var(--safe-top));
   left: 50%;
-  transform: translateX(-50%);
+  transform: translateX(-50%) translateY(0) scale(1);
   z-index: 3;
   padding: 6px 14px;
   border: 1px solid #ffffff1c;
@@ -750,6 +774,12 @@ select {
   font-size: 15px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
+  opacity: 1;
+  transition: opacity 140ms var(--ease-out), transform 140ms var(--ease-out);
+  @starting-style {
+    opacity: 0;
+    transform: translateX(-50%) translateY(-4px) scale(0.96);
+  }
 }
 #seek-feedback {
   position: absolute;
@@ -1232,9 +1262,14 @@ nav { gap: 8px; }
 @media (prefers-reduced-motion: reduce) {
   #player.idle .chrome { transform: none; }
   .more-speed button:active { transform: none; }
+  .extra-view .tile-retry:active { transform: translate(-50%, -50%); }
   #more-panel, #volume-panel, #grid-seek-panel {
     transition: opacity 120ms ease;
     @starting-style { opacity: 0; transform: none; }
+  }
+  #gesture-feedback {
+    transition: opacity 120ms ease;
+    @starting-style { opacity: 0; transform: translateX(-50%); }
   }
   #seek-ripple { transform: none !important; transition: opacity 100ms var(--ease-out); }
   #seek-feedback.nudge-a .seek-arrows,

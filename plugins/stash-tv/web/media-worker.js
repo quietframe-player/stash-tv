@@ -364,6 +364,7 @@ function startUpstreamPump(requestUrl, baseHeaders, startByte, endByte, entry, s
     end: endByte,
     expectedLen,
     consumed: () => consumed,
+    isDone: () => done && !error,
     async read() {
       while (!chunks.length) {
         if (error) throw error;
@@ -411,7 +412,7 @@ self.addEventListener("fetch", event => {
   event.respondWith((async () => {
     const cache = await openCache();
     const controller = new AbortController();
-    let cursor = start, pump = null, nextPump = null, closed = false;
+    let cursor = start, pump = null, nextPump = null, closed = false, cachedChunks = 0;
     let untrack = () => {};
     const abort = () => {
       if (closed) return;
@@ -425,7 +426,7 @@ self.addEventListener("fetch", event => {
     };
     const maybePrefetchNext = () => {
       if (!pump || nextPump || closed || controller.signal.aborted) return;
-      if (pump.consumed() < pump.expectedLen * 0.5) return;
+      if (!pump.isDone() && pump.consumed() < pump.expectedLen * 0.25) return;
       if (upstreamInFlight >= MAX_UPSTREAM_CONCURRENCY - 1 || upstreamQueue.length) return;
       const aheadStart = pump.end + 1;
       if (aheadStart > end) return;
@@ -477,15 +478,35 @@ self.addEventListener("fetch", event => {
             if (response) {
               const data = new Uint8Array(await response.arrayBuffer());
               if (data.byteLength !== chunk.end - chunk.start + 1) throw new Error("Incomplete cached range");
-              output.enqueue(data.subarray(cursor - chunk.start, last - chunk.start + 1));
+              const slice = data.subarray(cursor - chunk.start, last - chunk.start + 1);
+              cachedChunks++;
               cursor = last + 1;
+              // When finishing a multi-chunk cached startup block (>=2 chunks), start the first live
+              // upstream chunk while the browser decodes this final cached chunk so handoff has zero stall.
+              if (cachedChunks >= 2 && !nextPump && !pump && cursor <= end &&
+                  !controller.signal.aborted && upstreamInFlight < MAX_UPSTREAM_CONCURRENCY - 1 &&
+                  !upstreamQueue.length && !ranges.some(range => range.start <= cursor && range.end >= cursor)) {
+                const nextCached = ranges.find(range => range.start > cursor);
+                const aheadGapEnd = nextCached ? Math.min(end, nextCached.start - 1) : end;
+                const aheadEnd = Math.min(aheadGapEnd, cursor + UPSTREAM_CHUNK - 1);
+                if (aheadEnd >= cursor) {
+                  nextPump = startUpstreamPump(request.url, request.headers, cursor, aheadEnd, entry, controller.signal);
+                }
+              }
+              output.enqueue(slice);
               return;
             }
           }
-          const next = ranges.find(range => range.start > cursor);
-          const gapEnd = chunk ? Math.min(end, chunk.end) : next ? Math.min(end, next.start - 1) : end;
-          const last = Math.min(gapEnd, cursor + UPSTREAM_CHUNK - 1);
-          pump = startUpstreamPump(request.url, request.headers, cursor, last, entry, controller.signal);
+          if (nextPump && nextPump.start === cursor) {
+            pump = nextPump;
+            nextPump = null;
+          } else {
+            if (nextPump) { nextPump.cancel(); nextPump = null; }
+            const next = ranges.find(range => range.start > cursor);
+            const gapEnd = chunk ? Math.min(end, chunk.end) : next ? Math.min(end, next.start - 1) : end;
+            const last = Math.min(gapEnd, cursor + UPSTREAM_CHUNK - 1);
+            pump = startUpstreamPump(request.url, request.headers, cursor, last, entry, controller.signal);
+          }
           const value = await pump.read();
           if (!value) throw new Error("Empty original stream");
           cursor += value.byteLength;

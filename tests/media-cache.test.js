@@ -538,3 +538,126 @@ test("speculative 1-chunk read-ahead pipelining starts chunk 2 before chunk 1 fi
     "bytes=9437184-10485882",
   ]);
 });
+
+test("multi-chunk cached startup pre-warms the first live upstream chunk before c2 is read, while a single 2 MiB chunk does not", async () => {
+  const total = 8 * 1024 ** 2;
+  const cachedLen = 4 * 1024 ** 2; // 2 cached chunks (2 MiB each)
+  const full = new Uint8Array(total);
+  for (let i = 0; i < total; i++) full[i] = (i * 17) & 0xff;
+  const prepared = {
+    url: urls[0], bytes: cachedLen, total, mime: "video/mp4", modified: "",
+    signature: "handoff-prewarm", seconds: 0,
+    ranges: [{ start: 0, end: cachedLen - 1, data: full.slice(0, cachedLen).buffer }],
+  };
+  const seenRanges = [];
+  let upstreamStarted;
+  const upstreamStartedPromise = new Promise(resolve => { upstreamStarted = resolve; });
+  const worker = cacheWorker(
+    undefined,
+    async (url, options) => {
+      const range = options.headers.get("Range");
+      seenRanges.push(range);
+      upstreamStarted();
+      const [, start, end] = /^bytes=(\d+)-(\d+)$/.exec(range).map(Number);
+      return new Response(full.slice(start, end + 1), {
+        status: 206,
+        headers: { "Content-Range": "bytes " + start + "-" + end + "/" + total },
+      });
+    },
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1",
+  );
+  await worker.request({ type: "store", urls, prepared });
+  const res = await worker.fetch({ method: "GET", destination: "video", url: urls[0], headers: new Headers({ Range: "bytes=0-" }) });
+  const reader = res.body.getReader();
+  const c1 = await reader.read(); // 0..2 MiB; HWM=1 pulls cached c2 (2..4 MiB) which MUST pre-warm 4..8 MiB before c2 is read!
+  expect(c1.value.byteLength).toBe(2 * 1024 ** 2);
+  await Promise.race([
+    upstreamStartedPromise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error("Cache-to-live handoff did not pre-warm upstream chunk before c2 read")), 300)),
+  ]);
+  expect(seenRanges).toEqual(["bytes=4194304-8388607"]);
+  const c2 = await reader.read();
+  expect(c2.value.byteLength).toBe(2 * 1024 ** 2);
+  const parts = [c1.value, c2.value];
+  while (true) {
+    const step = await reader.read();
+    if (step.done) break;
+    parts.push(step.value);
+  }
+  const actual = new Uint8Array(total);
+  let off = 0;
+  for (const p of parts) { actual.set(p, off); off += p.byteLength; }
+  const digest = async data => Buffer.from(await crypto.subtle.digest("SHA-256", data)).toString("hex");
+  expect(await digest(actual)).toBe(await digest(full));
+
+  // Single 2 MiB cached chunk (1 chunk) must NOT eagerly prefetch upstream before the body is read.
+  const singleRanges = [];
+  const singleWorker = cacheWorker(
+    undefined,
+    async (url, options) => {
+      singleRanges.push(options.headers.get("Range"));
+      const [, start, end] = /^bytes=(\d+)-(\d+)$/.exec(options.headers.get("Range")).map(Number);
+      return new Response(new Uint8Array(end - start + 1), {
+        status: 206,
+        headers: { "Content-Range": "bytes " + start + "-" + end + "/" + total },
+      });
+    },
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1",
+  );
+  await singleWorker.request({
+    type: "store", urls,
+    prepared: {
+      url: urls[0], bytes: 2 * 1024 ** 2, total, mime: "video/mp4", modified: "",
+      signature: "single-2m", seconds: 0,
+      ranges: [{ start: 0, end: 2 * 1024 ** 2 - 1, data: new ArrayBuffer(2 * 1024 ** 2) }],
+    },
+  });
+  const singleRes = await singleWorker.fetch({ method: "GET", destination: "video", url: urls[0], headers: new Headers({ Range: "bytes=0-" }) });
+  await new Promise(r => setTimeout(r, 25));
+  expect(singleRanges).toEqual([]);
+  await singleRes.body.cancel();
+});
+
+test("truncated upstream chunk does not trigger speculative read-ahead before surfacing error", async () => {
+  const total = 10 * 1024 ** 2;
+  const cachedLen = 1024 ** 2;
+  const seenRanges = [];
+  const worker = cacheWorker(
+    undefined,
+    async (url, options) => {
+      seenRanges.push(options.headers.get("Range"));
+      const [, start, end] = /^bytes=(\d+)-(\d+)$/.exec(options.headers.get("Range")).map(Number);
+      // Truncated 128 KiB body for a 4 MiB Content-Range
+      return new Response(new Uint8Array(128 * 1024), {
+        status: 206,
+        headers: { "Content-Range": "bytes " + start + "-" + end + "/" + total },
+      });
+    },
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1",
+  );
+  await worker.request({
+    type: "store", urls,
+    prepared: {
+      url: urls[0], bytes: cachedLen, total, mime: "video/mp4", modified: "",
+      signature: "trunc-test", seconds: 0,
+      ranges: [{ start: 0, end: cachedLen - 1, data: new ArrayBuffer(cachedLen) }],
+    },
+  });
+  const res = await worker.fetch({ method: "GET", destination: "video", url: urls[0], headers: new Headers({ Range: "bytes=0-" }) });
+  const reader = res.body.getReader();
+  await reader.read(); // cached prefix
+  let received = 0;
+  let caught = null;
+  try {
+    while (true) {
+      const step = await reader.read();
+      if (step.done) break;
+      received += step.value.byteLength;
+    }
+  } catch (err) {
+    caught = err;
+  }
+  expect(received).toBe(128 * 1024);
+  expect(caught?.message).toContain("Incomplete original stream");
+  expect(seenRanges).toEqual(["bytes=1048576-5242879"]);
+});

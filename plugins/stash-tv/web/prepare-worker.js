@@ -4,7 +4,7 @@ const ITEM_LIMIT = 64 * 1024 * 1024;
 const INDEX_LIMIT = 12 * 1024 * 1024;
 const PAGE = 1024 * 1024;
 const STARTUP_SECONDS = 6;
-const STARTUP_BYTES = 24 * 1024 * 1024;
+const STARTUP_BYTES = 36 * 1024 * 1024;
 const RANGE_LOOKBEHIND = 128 * 1024;
 let active = null;
 
@@ -14,6 +14,8 @@ export function scanTopLevelBox(data, rangeStart, boxCursor, fileSize) {
   const rangeEnd = rangeStart + bytes.byteLength;
   let cursor = boxCursor;
   let spanning = null;
+  let ftyp = null;
+  let moov = null;
   while (cursor >= rangeStart && cursor + 8 <= rangeEnd) {
     const rel = cursor - rangeStart;
     const size32 = view.getUint32(rel, false);
@@ -28,21 +30,27 @@ export function scanTopLevelBox(data, rangeStart, boxCursor, fileSize) {
       const hi = view.getUint32(rel + 8, false);
       const lo = view.getUint32(rel + 12, false);
       boxSize = hi * 4294967296 + lo;
-      if (boxSize < 16) return { cursor, spanning: null };
+      if (boxSize < 16) return { cursor, spanning: null, ftyp, moov };
     } else if (size32 < 8) {
-      return { cursor, spanning: null };
+      return { cursor, spanning: null, ftyp, moov };
     } else {
       boxSize = size32;
     }
     const boxEnd = Math.min(fileSize, cursor + boxSize);
-    if (boxEnd <= cursor) return { cursor, spanning: null };
+    if (boxEnd <= cursor) return { cursor, spanning: null, ftyp, moov };
+    if (type === "moov") moov = { start: cursor, end: boxEnd };
     if (boxEnd > rangeEnd) {
       spanning = { type, start: cursor, end: boxEnd };
-      return { cursor: boxEnd, spanning };
+      return { cursor: boxEnd, spanning, ftyp, moov };
     }
+    if (type === "ftyp" && !ftyp) ftyp = { start: cursor, end: boxEnd };
     cursor = boxEnd;
   }
-  return { cursor, spanning };
+  return { cursor, spanning, ftyp, moov };
+}
+
+export function isSkippableBox(type) {
+  return type === "free" || type === "wide" || type === "skip" || type === "mdat";
 }
 
 export function planNextIndexEnd(nextOffset, fileSize, remainingBudget, spanning, page = PAGE) {
@@ -53,15 +61,36 @@ export function planNextIndexEnd(nextOffset, fileSize, remainingBudget, spanning
       return Math.min(limitEnd, spanning.end) - 1;
     }
     if (spanning.type === "free" || spanning.type === "wide" || spanning.type === "skip") {
-      // Cross leading padding plus one page of the following atom in a single read.
+      // Cross leading padding plus one page of the following atom in a single read if contiguous.
       return Math.min(limitEnd, spanning.end + page) - 1;
     }
   }
-  // After jumping past mdat to a tail moov, fetch the entire remaining tail in one shot if it fits.
+  // After jumping past mdat or padding to a tail moov, fetch the entire remaining tail in one shot if it fits.
   if (nextOffset > 0 && fileSize - nextOffset <= remainingBudget) {
     return fileSize - 1;
   }
   return Math.min(limitEnd, nextOffset + page) - 1;
+}
+
+export function selectMediaTracks(tracks, primaryVideoId) {
+  return (tracks || []).filter(item => item.id === primaryVideoId || item.type === "audio");
+}
+
+function copyRangeBytes(ranges, start, end) {
+  const length = end - start;
+  if (length <= 0) return null;
+  const out = new Uint8Array(length);
+  let cursor = start;
+  const sorted = [...ranges].sort((a, b) => a.start - b.start);
+  for (const range of sorted) {
+    if (range.end < cursor) continue;
+    if (range.start > cursor) return null;
+    const takeEnd = Math.min(end, range.end + 1);
+    out.set(new Uint8Array(range.data, cursor - range.start, takeEnd - cursor), cursor - start);
+    cursor = takeEnd;
+    if (cursor >= end) return out.buffer;
+  }
+  return null;
 }
 
 function trackShift(track, movieTimescale) {
@@ -118,35 +147,87 @@ async function prepare(input, signal) {
     ranges.push(range);
     return range;
   }
-  const file = createFile(false);
+  let file = createFile(false);
   let info, parserError;
   file.onReady = value => { info = value; };
   file.onError = error => { parserError = new Error(String(error)); };
   let offset = 0, indexBytes = 0, boxCursor = 0, spanningBox = null;
+  let skippedPadding = false, ftypBox = null, moovBox = null;
   let nextReadEnd = Math.min(input.size, PAGE) - 1;
   while (!info) {
     // Native readers align byte ranges before the start of an MP4 index or keyframe.
     const start = Math.max((ranges.at(-1)?.end ?? -1) + 1, offset - RANGE_LOOKBEHIND);
     const range = await read(start, Math.min(total || input.size, nextReadEnd + 1) - 1);
     indexBytes += range.data.byteLength;
-    const index = start === offset ? range.data : range.data.slice(offset - start);
-    index.fileStart = offset;
-    const suggested = file.appendBuffer(index);
-    if (parserError) throw parserError;
-    if (info) break;
-    // Only mdat payloads can skip bytes; incomplete headers and padding must stay contiguous.
-    const next = file.parsingMdat ? suggested : range.end + 1;
-    if (indexBytes >= INDEX_LIMIT || next >= input.size || next <= range.end)
-      throw new Error("MP4 index exceeds preparation limit");
     const fileSize = total || input.size;
-    if (next > range.end + 1) {
+    let suggested = range.end + 1;
+    if (!skippedPadding) {
+      const index = start === offset ? range.data : range.data.slice(offset - start);
+      index.fileStart = offset;
+      suggested = file.appendBuffer(index);
+      if (parserError) throw parserError;
+      if (info) break;
+    }
+    if (boxCursor <= range.end) {
+      let scanBuf = range.data, scanStart = range.start;
+      if (boxCursor < range.start) {
+        const stitched = copyRangeBytes(ranges, boxCursor, range.end + 1);
+        if (stitched) {
+          scanBuf = stitched;
+          scanStart = boxCursor;
+        }
+      }
+      if (boxCursor >= scanStart) {
+        const scan = scanTopLevelBox(scanBuf, scanStart, boxCursor, fileSize);
+        if (scan.ftyp && !ftypBox) ftypBox = scan.ftyp;
+        if (scan.moov) moovBox = scan.moov;
+        boxCursor = scan.cursor;
+        spanningBox = scan.spanning;
+      }
+    }
+    if (skippedPadding && moovBox && moovBox.end <= range.end + 1) {
+      const moovData = copyRangeBytes(ranges, moovBox.start, moovBox.end);
+      if (moovData) {
+        file = createFile(false);
+        parserError = null;
+        file.onReady = value => { info = value; };
+        file.onError = error => { parserError = new Error(String(error)); };
+        let syntheticOffset = 0;
+        if (ftypBox) {
+          const ftypData = copyRangeBytes(ranges, ftypBox.start, ftypBox.end);
+          if (ftypData) {
+            ftypData.fileStart = 0;
+            file.appendBuffer(ftypData);
+            syntheticOffset = ftypData.byteLength;
+          }
+        }
+        moovData.fileStart = syntheticOffset;
+        file.appendBuffer(moovData);
+        if (parserError) throw parserError;
+        if (info) break;
+      }
+      throw new Error("MP4 index exceeds preparation limit");
+    }
+    let next;
+    const skipRemaining = spanningBox ? spanningBox.end - (range.end + 1) : 0;
+    if (spanningBox && isSkippableBox(spanningBox.type) &&
+        (spanningBox.type === "mdat" ? skipRemaining > 0 : skipRemaining > RANGE_LOOKBEHIND)) {
+      // Jump straight past large free/wide/skip padding or mdat instead of downloading zero padding.
+      if (spanningBox.type !== "mdat") skippedPadding = true;
+      next = spanningBox.end;
       boxCursor = next;
       spanningBox = null;
-    } else if (boxCursor <= range.end) {
-      const scan = scanTopLevelBox(range.data, range.start, boxCursor, fileSize);
-      boxCursor = scan.cursor;
-      spanningBox = scan.spanning;
+    } else if (!skippedPadding && file.parsingMdat) {
+      next = suggested;
+      if (next > range.end + 1) {
+        boxCursor = next;
+        spanningBox = null;
+      }
+    } else {
+      next = range.end + 1;
     }
+    if (indexBytes >= INDEX_LIMIT || next >= fileSize || next <= range.end)
+      throw new Error("MP4 index exceeds preparation limit");
     const lookbehind = Math.max(0, next - Math.max(range.end + 1, next - RANGE_LOOKBEHIND));
     const remainingBudget = INDEX_LIMIT - indexBytes - lookbehind;
     if (remainingBudget <= 0) throw new Error("MP4 index exceeds preparation limit");
@@ -159,8 +240,8 @@ async function prepare(input, signal) {
   const shift = trackShift(track, info.timescale);
   const duration = info.duration / info.timescale;
   const target = Math.max(0, Math.min(input.seconds, duration - 0.05));
-  // Budget the actual byte span of complete samples from the preceding keyframe through
-  // the checkpoint, then add optional lookahead only while remaining within startupBytes.
+  // Budget the actual byte span of complete A/V samples from the preceding keyframe through
+  // the checkpoint, ignoring metadata/timecode tracks that often sit at EOF.
   const maxSeconds = Number.isFinite(input.startupSeconds) ? Math.max(2, Math.min(STARTUP_SECONDS, input.startupSeconds)) : STARTUP_SECONDS;
   const maxBytes = Number.isFinite(input.startupBytes) ? Math.max(2 * 1024 * 1024, Math.min(ITEM_LIMIT, input.startupBytes)) : STARTUP_BYTES;
   const byteBudget = Math.min(maxBytes, ITEM_LIMIT - bytes);
@@ -175,13 +256,15 @@ async function prepare(input, signal) {
   if (first < 0) throw new Error("No preceding keyframe");
   let reqStart = track.samples[first].offset;
   let reqEnd = reqStart + track.samples[first].size - 1;
+  const audioRequired = [];
   const lookahead = [];
-  for (const item of info.tracks) {
+  for (const item of selectMediaTracks(info.tracks, videoInfo.id)) {
     const t = file.getTrackById(item.id);
     const samples = t.samples;
     const delay = trackShift(t, info.timescale);
     const isPrimaryVideo = item.id === track.tkhd.track_id;
     let reachedTarget = false;
+    let trackReqStart = Infinity, trackReqEnd = -1;
     for (let i = isPrimaryVideo ? first : 0; i < samples.length; i++) {
       const sample = samples[i];
       const seconds = sample.cts / sample.timescale - delay;
@@ -193,37 +276,84 @@ async function prepare(input, signal) {
         : (seconds <= target + 0.05);
       if (isPrimaryVideo && seconds >= target) reachedTarget = true;
       if (required) {
-        reqStart = Math.min(reqStart, sample.offset);
-        reqEnd = Math.max(reqEnd, sampleEnd);
+        if (isPrimaryVideo) {
+          reqStart = Math.min(reqStart, sample.offset);
+          reqEnd = Math.max(reqEnd, sampleEnd);
+        } else {
+          trackReqStart = Math.min(trackReqStart, sample.offset);
+          trackReqEnd = Math.max(trackReqEnd, sampleEnd);
+        }
       } else {
-        lookahead.push({ seconds, start: sample.offset, end: sampleEnd });
+        lookahead.push({ seconds, start: sample.offset, end: sampleEnd, trackId: item.id });
       }
+    }
+    if (!isPrimaryVideo && trackReqEnd >= trackReqStart) {
+      audioRequired.push({ trackId: item.id, start: trackReqStart, end: trackReqEnd });
     }
   }
   const existingRanges = [...ranges].sort((a, b) => a.start - b.start);
-  let start = Math.max(0, reqStart - RANGE_LOOKBEHIND);
-  let end = reqEnd;
-  if (uncoveredBytes(existingRanges, start, end) > byteBudget) {
+  const spans = [{ start: Math.max(0, reqStart - RANGE_LOOKBEHIND), end: reqEnd, rawStart: reqStart }];
+  const trackSpan = new Map([[videoInfo.id, spans[0]]]);
+  const MERGE_GAP = 2 * RANGE_LOOKBEHIND;
+  for (const audio of audioRequired) {
+    // Only merge audio into an existing span when truly interleaved (<=256 KiB gap);
+    // keep non-interleaved tracks separate so gaps never consume the startup budget.
+    let host = null;
+    for (const span of spans) {
+      const gap = audio.start > span.end ? audio.start - span.end - 1
+        : span.rawStart > audio.end ? span.rawStart - audio.end - 1 : 0;
+      if (gap <= MERGE_GAP) { host = span; break; }
+    }
+    if (host) {
+      host.rawStart = Math.min(host.rawStart, audio.start);
+      host.start = Math.max(0, host.rawStart - RANGE_LOOKBEHIND);
+      host.end = Math.max(host.end, audio.end);
+      trackSpan.set(audio.trackId, host);
+    } else {
+      const separate = { start: Math.max(0, audio.start - RANGE_LOOKBEHIND), end: audio.end, rawStart: audio.start };
+      spans.push(separate);
+      trackSpan.set(audio.trackId, separate);
+    }
+  }
+  const totalUncovered = () => {
+    const merged = [...spans].sort((a, b) => a.start - b.start);
+    let total = 0, prevEnd = -1;
+    for (const span of merged) {
+      const s = Math.max(span.start, prevEnd + 1);
+      if (s <= span.end) {
+        total += uncoveredBytes(existingRanges, s, span.end);
+        prevEnd = span.end;
+      }
+    }
+    return total;
+  };
+  if (totalUncovered() > byteBudget) {
     // Try without extra lookbehind before giving up on a tight GOP.
-    start = reqStart;
-    if (uncoveredBytes(existingRanges, start, end) > byteBudget)
+    for (const span of spans) span.start = span.rawStart;
+    if (totalUncovered() > byteBudget)
       throw new Error("Checkpoint exceeds startup budget");
   }
   lookahead.sort((a, b) => a.seconds - b.seconds);
   for (const sample of lookahead) {
-    const nextStart = Math.min(start, Math.max(0, sample.start - RANGE_LOOKBEHIND));
-    const nextEnd = Math.max(end, sample.end);
-    if (uncoveredBytes(existingRanges, nextStart, nextEnd) > byteBudget) break;
-    start = nextStart;
-    end = nextEnd;
+    const targetSpan = trackSpan.get(sample.trackId) || spans[0];
+    const prevStart = targetSpan.start, prevEnd = targetSpan.end;
+    targetSpan.start = Math.min(prevStart, Math.max(0, sample.start - RANGE_LOOKBEHIND));
+    targetSpan.end = Math.max(prevEnd, sample.end);
+    if (totalUncovered() > byteBudget) {
+      targetSpan.start = prevStart;
+      targetSpan.end = prevEnd;
+    }
   }
-  let cursor = start;
-  for (const range of existingRanges) {
-    if (range.end < cursor || range.start > end) continue;
-    if (range.start > cursor) await read(cursor, range.start - 1);
-    cursor = Math.max(cursor, range.end + 1);
+  const fetchList = [...spans].sort((a, b) => a.start - b.start);
+  for (const span of fetchList) {
+    let cursor = span.start;
+    for (const range of [...ranges].sort((a, b) => a.start - b.start)) {
+      if (range.end < cursor || range.start > span.end) continue;
+      if (range.start > cursor) await read(cursor, range.start - 1);
+      cursor = Math.max(cursor, range.end + 1);
+    }
+    if (cursor <= span.end) await read(cursor, span.end);
   }
-  if (cursor <= end) await read(cursor, end);
   let bitmap = null, frameTime = null;
   if (input.decodeFrame !== false && typeof VideoDecoder === "function" && typeof createImageBitmap === "function") {
     let decoder, chosen;
@@ -275,7 +405,7 @@ async function prepare(input, signal) {
       if (chosen && target - chosen.timestamp / 1000000 < 0.15) {
         const width = Math.min(1280, chosen.displayWidth);
         bitmap = await createImageBitmap(chosen, { resizeWidth: width,
-          resizeHeight: Math.round(width * chosen.displayHeight / chosen.displayWidth), resizeQuality: "low" });
+          resizeHeight: Math.round(width * chosen.displayHeight / chosen.displayWidth), resizeQuality: "medium" });
         frameTime = chosen.timestamp / 1000000;
       }
     } catch (error) { if (signal.aborted) throw error; }

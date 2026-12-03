@@ -351,6 +351,7 @@ async function boot() {
   const positions = new Map();
   const previewCache = new Map();
   const previewInFlight = new Map();
+  let neighbourPreviewController = null;
   let buffer = null;
   let bufferSetup = null;
   let bufferUnavailable = false;
@@ -479,7 +480,7 @@ async function boot() {
   let pan = 0.5;
   const seekFeedback = { side: 0, seconds: 0, until: 0, timer: 0, pulseTimer: 0, parity: false };
   const pillState = { sticky: false, timer: 0 };
-  const osdState = { timer: 0 };
+  const osdState = { timer: 0, parity: false };
   const keySeekHud = { side: 0, seconds: 0, until: 0, timer: 0 };
 
   function showPill(text, sticky = false) {
@@ -506,7 +507,10 @@ async function boot() {
   }
   function showActionOsd(kind, duration = 550) {
     clearTimeout(osdState.timer);
+    osdState.parity = !osdState.parity;
     actionFeedbackEl.dataset.kind = kind;
+    actionFeedbackEl.classList.remove(osdState.parity ? "osd-b" : "osd-a");
+    actionFeedbackEl.classList.add(osdState.parity ? "osd-a" : "osd-b");
     actionFeedbackEl.hidden = false;
     osdState.timer = setTimeout(function () {
       osdState.timer = 0;
@@ -922,18 +926,18 @@ async function boot() {
   function paintSeek() {
     const max = Number(seekEl.max) || 1;
     const seconds = Number(seekEl.value);
-    const percent = Math.max(0, Math.min(100, (seconds / max) * 100));
+    const percent = Math.round(Math.max(0, Math.min(100, (seconds / max) * 100)) * 100) / 100;
     const progress = percent + "%";
     if (state.lastProgress !== progress) {
       state.lastProgress = progress;
       seekEl.style.setProperty("--progress", progress);
     }
-    const buffered = Math.max(percent, state.bufferedPercent) + "%";
+    const buffered = Math.round(Math.max(percent, state.bufferedPercent) * 100) / 100 + "%";
     if (state.lastBuffered !== buffered) {
       state.lastBuffered = buffered;
       seekEl.style.setProperty("--buffered", buffered);
     }
-    const hover = (state.hoverPercent !== null ? Math.max(percent, state.hoverPercent) : percent) + "%";
+    const hover = Math.round((state.hoverPercent !== null ? Math.max(percent, state.hoverPercent) : percent) * 100) / 100 + "%";
     if (state.lastHover !== hover) {
       state.lastHover = hover;
       seekEl.style.setProperty("--hover", hover);
@@ -1500,6 +1504,10 @@ async function boot() {
     ++bufferPlan;
     planDirty = true;
     preparationAllowed = null;
+    if (neighbourPreviewController) {
+      neighbourPreviewController.abort();
+      neighbourPreviewController = null;
+    }
     for (const [id, controller] of speculativeControllers) {
       cache.delete(id);
       controller.abort();
@@ -1534,6 +1542,10 @@ async function boot() {
     }
     if (!buffer || preparationAllowed === null || allowed === preparationAllowed) return;
     preparationAllowed = allowed;
+    if (!allowed && neighbourPreviewController) {
+      neighbourPreviewController.abort();
+      neighbourPreviewController = null;
+    }
     buffer.pause(!allowed);
   }
 
@@ -1556,10 +1568,11 @@ async function boot() {
     });
     const decodeFrame = state.layout === 1;
     const startupBytes = state.layout === 1
-      ? (isMobilePlayer() ? 12 * 1024 * 1024 : 24 * 1024 * 1024)
-      : (isMobilePlayer() ? 8 * 1024 * 1024 : 12 * 1024 * 1024);
+      ? (isMobilePlayer() ? 24 * 1024 * 1024 : 36 * 1024 * 1024)
+      : (isMobilePlayer() ? 8 * 1024 * 1024 : 16 * 1024 * 1024);
     const startupSeconds = state.layout === 1 ? 6 : 3;
     const items = [];
+    let nextPreviewScene = null;
     // Fetch speculative neighbour metadata serially and abort immediately if foreground
     // playback loads, seeks, or drops below its buffer reserve.
     for (const neighbour of neighbours) {
@@ -1573,6 +1586,7 @@ async function boot() {
           planDirty = true;
           return;
         }
+        if (!neighbour.current && !nextPreviewScene && scene.paths?.vtt) nextPreviewScene = scene;
         const file = scene.files[0];
         const source = scene.sources[0];
         if (!file || file.format !== "mp4" || !source || source.offset) continue;
@@ -1600,6 +1614,13 @@ async function boot() {
     const allowed = hasPlaybackReserve(Boolean(preparationAllowed));
     preparationAllowed = allowed;
     service.pause(!allowed);
+    if (allowed && state.layout === 1 && nextPreviewScene?.paths?.vtt && !neighbourPreviewController) {
+      const controller = new AbortController();
+      neighbourPreviewController = controller;
+      loadScenePreview(nextPreviewScene, controller.signal).finally(() => {
+        if (neighbourPreviewController === controller) neighbourPreviewController = null;
+      });
+    }
   }
 
   function clearSourceTimer() {
@@ -1742,6 +1763,18 @@ async function boot() {
       if (frame && generation === state.generation && player.dataset.videoReady !== "true") {
         drawStill(byId("grid-cover"), frame, undefined, 640);
         byId("grid-cover").hidden = false;
+      }
+    });
+    else if (!transition && id) getStill(id).then(frame => {
+      if (frame && generation === state.generation &&
+          player.dataset.videoReady !== "true" && swipe.phase === "idle") {
+        drawStill(swipeIncomingEl, frame);
+        swipeIncomingEl.style.objectPosition = "50% 50%";
+        swipeIncomingEl.style.transform = "translate3d(0,0,0)";
+        swipeIncomingEl.hidden = false;
+        swipe.phase = "loading";
+        swipe.target = id;
+        player.dataset.swipePhase = "loading";
       }
     });
     const available = state.uniqueCount;
@@ -2273,16 +2306,37 @@ async function boot() {
     swipeIncomingEl.width = swipeIncomingEl.height = 0;
   }
 
+  function restoreLoadingStill() {
+    if (player.dataset.videoReady !== "true" && !swipeOutgoingEl.hidden && swipeOutgoingEl.width) {
+      drawStill(swipeIncomingEl, swipeOutgoingEl);
+      swipeIncomingEl.style.objectPosition = swipeOutgoingEl.style.objectPosition;
+      swipeIncomingEl.style.transform = "translate3d(0,0,0)";
+      swipeIncomingEl.hidden = false;
+      swipeOutgoingEl.hidden = true;
+      swipeOutgoingEl.style.transform = "";
+      swipeOutgoingEl.width = swipeOutgoingEl.height = 0;
+      video.style.transform = "";
+      swipe.phase = "loading";
+      swipe.offset = swipe.origin = swipe.backdropOffset = 0;
+      player.dataset.swipePhase = "loading";
+      return true;
+    }
+    return false;
+  }
+
   function returnSwipe() {
     if (swipe.phase !== "dragging") return;
-    if (reducedMotion()) return resetSwipe();
+    if (reducedMotion()) { if (!restoreLoadingStill()) resetSwipe(); return; }
     swipe.phase = "returning";
     player.dataset.swipePhase = "returning";
     if (state.layout > 1) viewsEl.style.transform = "translate3d(0,0,0)";
-    video.style.transform = "translateY(0px)";
-    swipeOutgoingEl.style.transform = "translateY(" + swipe.backdropOffset + "px)";
-    swipeIncomingEl.style.transform = "translateY(" + swipe.direction * swipe.height + "px)";
-    swipe.timer = setTimeout(function () { resetSwipe(); showControls(); }, 180);
+    video.style.transform = "translate3d(0,0,0)";
+    swipeOutgoingEl.style.transform = "translate3d(0," + swipe.backdropOffset + "px,0)";
+    swipeIncomingEl.style.transform = "translate3d(0," + swipe.direction * swipe.height + "px,0)";
+    swipe.timer = setTimeout(function () {
+      if (!restoreLoadingStill()) resetSwipe();
+      showControls();
+    }, 180);
   }
 
   function startSwipe() {
@@ -2304,9 +2358,9 @@ async function boot() {
       else frame.width = frame.height = 0;
       frame.style.objectPosition = incoming.style.objectPosition;
       frame.hidden = false;
-      frame.style.transform = "translateY(0px)";
+      frame.style.transform = "translate3d(0,0,0)";
       frame.style.opacity = "1";
-      video.style.transform = "translateY(0px)";
+      video.style.transform = "translate3d(0,0,0)";
       swipe.target = null;
       swipe.generation++;
     }
@@ -2315,8 +2369,8 @@ async function boot() {
       : new DOMMatrix(getComputedStyle(frame).transform).m42 - swipe.origin;
     swipe.phase = "dragging";
     player.dataset.swipePhase = "dragging";
-    video.style.transform = "translateY(" + swipe.origin + "px)";
-    frame.style.transform = "translateY(" + (swipe.origin + swipe.backdropOffset) + "px)";
+    video.style.transform = "translate3d(0," + swipe.origin + "px,0)";
+    frame.style.transform = "translate3d(0," + (swipe.origin + swipe.backdropOffset) + "px,0)";
   }
 
   function moveSwipe(offset) {
@@ -2333,9 +2387,9 @@ async function boot() {
     const limit = swipe.height * 0.1;
     const drag = available ? offset : offset / (1 + Math.abs(offset) / limit);
     swipe.offset = Math.max(-swipe.height, Math.min(swipe.height, swipe.origin + drag));
-    video.style.transform = "translateY(" + swipe.offset + "px)";
-    swipeOutgoingEl.style.transform = "translateY(" + (swipe.offset + swipe.backdropOffset) + "px)";
-    swipeIncomingEl.style.transform = "translateY(" + (swipe.offset + direction * swipe.height) + "px)";
+    video.style.transform = "translate3d(0," + swipe.offset + "px,0)";
+    swipeOutgoingEl.style.transform = "translate3d(0," + (swipe.offset + swipe.backdropOffset) + "px,0)";
+    swipeIncomingEl.style.transform = "translate3d(0," + (swipe.offset + direction * swipe.height) + "px,0)";
   }
 
   function prepareIncoming(id, direction) {
@@ -2368,18 +2422,18 @@ async function boot() {
     }
     frame.hidden = false;
     frame.style.opacity = "1";
-    frame.style.transform = "translateY(" + swipe.offset + "px)";
+    frame.style.transform = "translate3d(0," + swipe.offset + "px,0)";
     prepareIncoming(id, direction);
-    incoming.style.transform = "translateY(" + (reduce ? 0 : swipe.offset + direction * swipe.height) + "px)";
-    video.style.transform = "translateY(0px)";
+    incoming.style.transform = "translate3d(0," + (reduce ? 0 : swipe.offset + direction * swipe.height) + "px,0)";
+    video.style.transform = "translate3d(0,0,0)";
     frame.getBoundingClientRect();
     swipe.phase = reduce ? "fading" : "settling";
     player.dataset.swipePhase = swipe.phase;
     swipe.frame = requestAnimationFrame(function () {
       swipe.frame = 0;
-      incoming.style.transform = "translateY(0px)";
+      incoming.style.transform = "translate3d(0,0,0)";
       if (swipe.phase === "fading") frame.style.opacity = "0";
-      else frame.style.transform = "translateY(" + -direction * swipe.height + "px)";
+      else frame.style.transform = "translate3d(0," + -direction * swipe.height + "px,0)";
       swipe.timer = setTimeout(function () {
         if (player.dataset.videoReady === "true") resetSwipe();
         else {
@@ -2893,7 +2947,7 @@ async function boot() {
     scrub.precision = 1;
     delete range.dataset.scrubbing;
     if (range.hasPointerCapture(id)) range.releasePointerCapture(id);
-    if (commit && current) seek(target);
+    if (commit && current) seek(target, false);
     else { hidePreview(); scheduleTimeline(); }
     if (restore && current && state.wantsPlay && !document.hidden) play();
     multiview?.suspend(document.hidden);

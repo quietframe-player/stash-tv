@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { scanTopLevelBox, planNextIndexEnd } from "../plugins/stash-tv/web/prepare-worker.js";
+import { scanTopLevelBox, planNextIndexEnd, isSkippableBox, selectMediaTracks } from "../plugins/stash-tv/web/prepare-worker.js";
 
 function writeBoxHeader(buf, offset, type, size) {
   const view = new DataView(buf.buffer, buf.byteOffset, buf.byteLength);
@@ -78,11 +78,11 @@ test("straddling box header, malformed size, and oversized moov fall back safely
   const chunk0 = new Uint8Array(PAGE);
   writeBoxHeader(chunk0, 0, "ftyp", PAGE - 4);
   const scan0 = scanTopLevelBox(chunk0.buffer, 0, 0, fileSize);
-  expect(scan0).toEqual({ cursor: PAGE - 4, spanning: null });
+  expect(scan0).toEqual({ cursor: PAGE - 4, spanning: null, ftyp: { start: 0, end: PAGE - 4 }, moov: null });
   // On chunk 1 starting at PAGE, boxCursor (PAGE - 4) < rangeStart (PAGE), so scan safely no-ops to default PAGE.
   const chunk1 = new Uint8Array(PAGE).fill(0xff);
   const scan1 = scanTopLevelBox(chunk1.buffer, PAGE, scan0.cursor, fileSize);
-  expect(scan1).toEqual({ cursor: PAGE - 4, spanning: null });
+  expect(scan1).toEqual({ cursor: PAGE - 4, spanning: null, ftyp: null, moov: null });
   expect(planNextIndexEnd(2 * PAGE, fileSize, 10 * PAGE, scan1.spanning, PAGE)).toBe(3 * PAGE - 1);
 
   // Oversized 30 MB moov must stay capped by remainingBudget.
@@ -94,5 +94,33 @@ test("straddling box header, malformed size, and oversized moov fall back safely
   // Malformed box size < 8 stops cleanly.
   const bad = new Uint8Array(64);
   writeBoxHeader(bad, 0, "ftyp", 4);
-  expect(scanTopLevelBox(bad.buffer, 0, 0, fileSize)).toEqual({ cursor: 0, spanning: null });
+  expect(scanTopLevelBox(bad.buffer, 0, 0, fileSize)).toEqual({ cursor: 0, spanning: null, ftyp: null, moov: null });
+});
+
+test("skippable padding boxes capture ftyp and identify direct jumps without downloading zeros", () => {
+  const PAGE = 1024 * 1024;
+  const fileSize = 11_721_025_904; // 11.72 GB file like scene 113
+  const chunk0 = new Uint8Array(PAGE);
+  writeBoxHeader(chunk0, 0, "ftyp", 36);
+  writeBoxHeader(chunk0, 36, "free", 7_156_218);
+
+  const scan = scanTopLevelBox(chunk0.buffer, 0, 0, fileSize);
+  expect(scan.ftyp).toEqual({ start: 0, end: 36 });
+  expect(scan.moov).toBeNull();
+  expect(scan.spanning).toEqual({ type: "free", start: 36, end: 7_156_254 });
+  expect(isSkippableBox(scan.spanning.type)).toBe(true);
+  expect(isSkippableBox("mdat")).toBe(true);
+  expect(isSkippableBox("moov")).toBe(false);
+});
+
+test("selectMediaTracks excludes metadata, text, and subtitle tracks sitting at EOF", () => {
+  const tracks = [
+    { id: 1, type: "video" },
+    { id: 2, type: "audio" },
+    { id: 3, type: "metadata" },
+    { id: 4, type: "subtitles" },
+    { id: 5, type: "audio" },
+    { id: 6, type: "video" },
+  ];
+  expect(selectMediaTracks(tracks, 1).map(t => t.id)).toEqual([1, 2, 5]);
 });
