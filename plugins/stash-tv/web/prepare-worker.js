@@ -1,12 +1,68 @@
 import { createFile, DataStream } from "./mp4box-parser.js?v=2.4.1";
 
 const ITEM_LIMIT = 64 * 1024 * 1024;
-const INDEX_LIMIT = 8 * 1024 * 1024;
+const INDEX_LIMIT = 12 * 1024 * 1024;
 const PAGE = 1024 * 1024;
 const STARTUP_SECONDS = 6;
 const STARTUP_BYTES = 24 * 1024 * 1024;
 const RANGE_LOOKBEHIND = 128 * 1024;
 let active = null;
+
+export function scanTopLevelBox(data, rangeStart, boxCursor, fileSize) {
+  const bytes = new Uint8Array(data);
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  const rangeEnd = rangeStart + bytes.byteLength;
+  let cursor = boxCursor;
+  let spanning = null;
+  while (cursor >= rangeStart && cursor + 8 <= rangeEnd) {
+    const rel = cursor - rangeStart;
+    const size32 = view.getUint32(rel, false);
+    const type = String.fromCharCode(
+      bytes[rel + 4], bytes[rel + 5], bytes[rel + 6], bytes[rel + 7],
+    );
+    let boxSize;
+    if (size32 === 0) {
+      boxSize = fileSize - cursor;
+    } else if (size32 === 1) {
+      if (cursor + 16 > rangeEnd) break;
+      const hi = view.getUint32(rel + 8, false);
+      const lo = view.getUint32(rel + 12, false);
+      boxSize = hi * 4294967296 + lo;
+      if (boxSize < 16) return { cursor, spanning: null };
+    } else if (size32 < 8) {
+      return { cursor, spanning: null };
+    } else {
+      boxSize = size32;
+    }
+    const boxEnd = Math.min(fileSize, cursor + boxSize);
+    if (boxEnd <= cursor) return { cursor, spanning: null };
+    if (boxEnd > rangeEnd) {
+      spanning = { type, start: cursor, end: boxEnd };
+      return { cursor: boxEnd, spanning };
+    }
+    cursor = boxEnd;
+  }
+  return { cursor, spanning };
+}
+
+export function planNextIndexEnd(nextOffset, fileSize, remainingBudget, spanning, page = PAGE) {
+  const limitEnd = Math.min(fileSize, nextOffset + Math.max(1, remainingBudget));
+  if (spanning && nextOffset >= spanning.start && nextOffset < spanning.end) {
+    if (spanning.type === "moov") {
+      // Fetch the entire remaining moov atom in one request instead of sequential 1 MiB slices.
+      return Math.min(limitEnd, spanning.end) - 1;
+    }
+    if (spanning.type === "free" || spanning.type === "wide" || spanning.type === "skip") {
+      // Cross leading padding plus one page of the following atom in a single read.
+      return Math.min(limitEnd, spanning.end + page) - 1;
+    }
+  }
+  // After jumping past mdat to a tail moov, fetch the entire remaining tail in one shot if it fits.
+  if (nextOffset > 0 && fileSize - nextOffset <= remainingBudget) {
+    return fileSize - 1;
+  }
+  return Math.min(limitEnd, nextOffset + page) - 1;
+}
 
 function trackShift(track, movieTimescale) {
   const edits = track.edts?.elst.entries || [];
@@ -66,11 +122,12 @@ async function prepare(input, signal) {
   let info, parserError;
   file.onReady = value => { info = value; };
   file.onError = error => { parserError = new Error(String(error)); };
-  let offset = 0, indexBytes = 0;
+  let offset = 0, indexBytes = 0, boxCursor = 0, spanningBox = null;
+  let nextReadEnd = Math.min(input.size, PAGE) - 1;
   while (!info) {
     // Native readers align byte ranges before the start of an MP4 index or keyframe.
     const start = Math.max((ranges.at(-1)?.end ?? -1) + 1, offset - RANGE_LOOKBEHIND);
-    const range = await read(start, Math.min(total || input.size, offset + PAGE) - 1);
+    const range = await read(start, Math.min(total || input.size, nextReadEnd + 1) - 1);
     indexBytes += range.data.byteLength;
     const index = start === offset ? range.data : range.data.slice(offset - start);
     index.fileStart = offset;
@@ -81,6 +138,19 @@ async function prepare(input, signal) {
     const next = file.parsingMdat ? suggested : range.end + 1;
     if (indexBytes >= INDEX_LIMIT || next >= input.size || next <= range.end)
       throw new Error("MP4 index exceeds preparation limit");
+    const fileSize = total || input.size;
+    if (next > range.end + 1) {
+      boxCursor = next;
+      spanningBox = null;
+    } else if (boxCursor <= range.end) {
+      const scan = scanTopLevelBox(range.data, range.start, boxCursor, fileSize);
+      boxCursor = scan.cursor;
+      spanningBox = scan.spanning;
+    }
+    const lookbehind = Math.max(0, next - Math.max(range.end + 1, next - RANGE_LOOKBEHIND));
+    const remainingBudget = INDEX_LIMIT - indexBytes - lookbehind;
+    if (remainingBudget <= 0) throw new Error("MP4 index exceeds preparation limit");
+    nextReadEnd = planNextIndexEnd(next, fileSize, remainingBudget, spanningBox, PAGE);
     offset = next;
   }
   if (!info.videoTracks.length || info.isFragmented) throw new Error("No progressive MP4 video track");
@@ -216,7 +286,7 @@ async function prepare(input, signal) {
     total, modified, mime, bytes, ranges, bitmap, frameTime };
 }
 
-self.onmessage = async event => {
+if (typeof self !== "undefined") self.onmessage = async event => {
   if (event.data.type === "cancel") { active?.abort(); return; }
   if (event.data.type !== "prepare") return;
   active?.abort();
