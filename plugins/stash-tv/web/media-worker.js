@@ -14,6 +14,7 @@ let indexLoad = null;
 const urlMap = new Map();
 const activeStreams = new Map();
 const clientWanted = new Map();
+const bypassedRevisions = new Map();
 let upstreamInFlight = 0;
 const upstreamQueue = [];
 
@@ -66,6 +67,20 @@ function abortInactiveStreams(clientId, keepUrls) {
     if (keep.has(streamUrl)) continue;
     for (const handle of [...set]) handle.abort();
   }
+}
+function abortClientUrlStreams(clientId, streamUrl) {
+  const set = activeStreams.get(clientId)?.get(streamUrl);
+  if (!set) return;
+  for (const handle of [...set]) handle.abort();
+}
+function markBypass(clientId, streamUrl, revision) {
+  if (!streamUrl || !revision) return;
+  let map = bypassedRevisions.get(clientId);
+  if (!map) { map = new Map(); bypassedRevisions.set(clientId, map); }
+  map.set(streamUrl, revision);
+}
+function isBypassed(clientId, streamUrl, revision) {
+  return !!revision && bypassedRevisions.get(clientId)?.get(streamUrl) === revision;
 }
 function trackStream(clientId, streamUrl, handle) {
   let byUrl = activeStreams.get(clientId);
@@ -184,10 +199,25 @@ self.addEventListener("message", event => {
   const clientId = event.source?.id || "default";
   if (input?.type === "active") {
     abortInactiveStreams(clientId, input.urls);
-    if (input.close) clientWanted.delete(clientId);
-    else if (Array.isArray(input.urls) && input.urls.length) {
+    if (input.close) {
+      clientWanted.delete(clientId);
+      bypassedRevisions.delete(clientId);
+    } else if (Array.isArray(input.urls) && input.urls.length) {
       openCache().then(loadIndexes).then(() => syncUrlMap(input.urls)).catch(() => {});
     }
+    return;
+  }
+  if (input?.type === "bypass" && typeof input.url === "string") {
+    abortClientUrlStreams(clientId, input.url);
+    const port = event.ports[0];
+    const current = urlMap.get(input.url);
+    const done = current?.revision
+      ? Promise.resolve(markBypass(clientId, input.url, current.revision))
+      : openCache().then(loadIndexes).then(async () => {
+          const entry = indexMap?.get(await hash(input.url));
+          if (entry?.revision) markBypass(clientId, input.url, entry.revision);
+        }).catch(() => {});
+    event.waitUntil(done.finally(() => port?.postMessage({ result: { bypassed: true } })));
     return;
   }
   const port = event.ports[0];
@@ -265,6 +295,7 @@ function startUpstreamPump(requestUrl, baseHeaders, startByte, endByte, entry, s
   let error = null;
   let reader = null;
   let waiter = null;
+  let consumed = 0;
   const wake = () => {
     if (!waiter) return;
     const fn = waiter;
@@ -329,13 +360,19 @@ function startUpstreamPump(requestUrl, baseHeaders, startByte, endByte, entry, s
   })();
 
   return {
+    start: startByte,
+    end: endByte,
+    expectedLen,
+    consumed: () => consumed,
     async read() {
       while (!chunks.length) {
         if (error) throw error;
         if (done) return null;
         await new Promise(resolve => { waiter = resolve; });
       }
-      return chunks.shift();
+      const next = chunks.shift();
+      consumed += next.byteLength;
+      return next;
     },
     cancel,
   };
@@ -349,8 +386,9 @@ self.addEventListener("fetch", event => {
       url.origin !== self.location.origin || !/\/scene\/\d+\/stream$/.test(url.pathname)) return;
   // Bypass the Service Worker synchronously on cache misses and uncached seeks so
   // native media loaders (especially iOS/WebKit over HTTP/1.1) never leak SW fetches.
+  const clientId = event.clientId || "default";
   const entry = urlMap.get(url.href);
-  if (!entry || Date.now() - entry.stored > TTL) return;
+  if (!entry || Date.now() - entry.stored > TTL || isBypassed(clientId, url.href, entry.revision)) return;
   const ifRange = request.headers.get("If-Range");
   if (ifRange && ifRange !== entry.modified) return;
   const start = Number(match[1]);
@@ -370,11 +408,10 @@ self.addEventListener("fetch", event => {
         end = Math.min(requestedEnd, Math.max(end, ranges[i].end));
     }
   }
-  const clientId = event.clientId || "default";
   event.respondWith((async () => {
     const cache = await openCache();
     const controller = new AbortController();
-    let cursor = start, pump = null, closed = false;
+    let cursor = start, pump = null, nextPump = null, closed = false;
     let untrack = () => {};
     const abort = () => {
       if (closed) return;
@@ -383,6 +420,22 @@ self.addEventListener("fetch", event => {
       controller.abort();
       pump?.cancel();
       pump = null;
+      nextPump?.cancel();
+      nextPump = null;
+    };
+    const maybePrefetchNext = () => {
+      if (!pump || nextPump || closed || controller.signal.aborted) return;
+      if (pump.consumed() < pump.expectedLen * 0.5) return;
+      if (upstreamInFlight >= MAX_UPSTREAM_CONCURRENCY - 1 || upstreamQueue.length) return;
+      const aheadStart = pump.end + 1;
+      if (aheadStart > end) return;
+      if (ranges.some(range => range.start <= aheadStart && range.end >= aheadStart)) return;
+      const nextCached = ranges.find(range => range.start > aheadStart);
+      const aheadGapEnd = nextCached ? Math.min(end, nextCached.start - 1) : end;
+      const aheadEnd = Math.min(aheadGapEnd, aheadStart + UPSTREAM_CHUNK - 1);
+      if (aheadEnd >= aheadStart) {
+        nextPump = startUpstreamPump(request.url, request.headers, aheadStart, aheadEnd, entry, controller.signal);
+      }
     };
     untrack = trackStream(clientId, url.href, { abort, large: end - start + 1 > UPSTREAM_CHUNK });
     if (request.signal) {
@@ -395,8 +448,26 @@ self.addEventListener("fetch", event => {
           if (closed || controller.signal.aborted) { output.error(new Error("Stream aborted")); return; }
           if (pump) {
             const value = await pump.read();
-            if (value) { cursor += value.byteLength; output.enqueue(value); return; }
-            pump = null;
+            if (value) {
+              cursor += value.byteLength;
+              maybePrefetchNext();
+              output.enqueue(value);
+              return;
+            }
+            const promoted = nextPump && nextPump.start === cursor ? nextPump : null;
+            if (nextPump && nextPump !== promoted) nextPump.cancel();
+            pump = promoted;
+            nextPump = null;
+            if (pump) {
+              const prefetched = await pump.read();
+              if (prefetched) {
+                cursor += prefetched.byteLength;
+                maybePrefetchNext();
+                output.enqueue(prefetched);
+                return;
+              }
+              pump = null;
+            }
           }
           if (cursor > end) { closed = true; untrack(); output.close(); return; }
           const chunk = ranges.find(range => range.start <= cursor && range.end >= cursor);
@@ -418,8 +489,17 @@ self.addEventListener("fetch", event => {
           const value = await pump.read();
           if (!value) throw new Error("Empty original stream");
           cursor += value.byteLength;
+          maybePrefetchNext();
           output.enqueue(value);
-        } catch (error) { abort(); output.error(error); }
+        } catch (error) {
+          // If an upstream continuation failed mid-body, record a per-client bypass for this
+          // revision so automatic native recovery bypasses the Service Worker even after `active` syncs.
+          if (!controller.signal.aborted && entry.revision) {
+            markBypass(clientId, url.href, entry.revision);
+          }
+          abort();
+          output.error(error);
+        }
       },
       cancel() { abort(); },
     });

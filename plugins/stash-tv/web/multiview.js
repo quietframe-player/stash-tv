@@ -85,7 +85,9 @@ export function createMultiview(options) {
     const anyIntent = Boolean(options.primaryController.wantsPlay?.()) ||
       slots.some(slot => slot.wantsPlay && slot.phase !== "error");
     const allPaused = [options.primaryController.video, ...slots.map(slot => slot.video)].every(video => video.paused);
-    groupPlaying(allPaused && !anyIntent);
+    const next = allPaused && !anyIntent;
+    groupPlaying(next);
+    return next;
   }
   function open(snapshot) {
     options.closeSeekPanel();
@@ -183,7 +185,23 @@ export function createMultiview(options) {
     details.append(label, range); node.append(frame, details);
     options.seekRows.appendChild(node);
     let pointer = null, pending = null, thumbnailAt = -1, thumbnailSource = "";
-    let lastProgress = "", lastBuffered = "", dragState = null;
+    let lastProgress = "", lastBuffered = "", dragState = null, previewData = null, previewSceneId = "";
+    function loadRowPreview() {
+      const scene = controller.scene?.();
+      if (!scene || !options.getPreview) return;
+      if (previewSceneId === scene.id) return;
+      previewSceneId = scene.id;
+      previewData = null;
+      options.getPreview(scene).then(data => {
+        if (previewSceneId !== scene.id) return;
+        if (data) {
+          previewData = data;
+          if (pointer !== null) row.render();
+        } else {
+          previewSceneId = "";
+        }
+      });
+    }
     const row = {
       range, controller,
       clearPending() { pending = null; },
@@ -223,6 +241,14 @@ export function createMultiview(options) {
         if (time.textContent !== text) {
           time.textContent = text;
           range.setAttribute("aria-valuetext", text);
+        }
+        if (pointer !== null && previewData?.cues?.length && previewData.image && options.previewAt) {
+          const cue = options.previewAt(previewData.cues, seconds);
+          if (cue) {
+            context.drawImage(previewData.image, cue.x, cue.y, cue.width, cue.height, 0, 0, 96, 54);
+            thumbnailAt = -2;
+            return;
+          }
         }
         const at = Math.floor(pos / 3);
         if ((at !== thumbnailAt || video.currentSrc !== thumbnailSource) &&
@@ -295,6 +321,7 @@ export function createMultiview(options) {
         value: Number(range.value),
       };
       range.dataset.scrubbing = "true";
+      loadRowPreview();
       try { range.setPointerCapture(pointer); } catch {}
       document.addEventListener("pointermove", onDocMove);
       document.addEventListener("pointerup", onDocUp);
@@ -453,6 +480,7 @@ export function createMultiview(options) {
     clearTimer(slot);
     slot.id = id;
     slot.scene = null;
+    slot.midStreamRetried = false;
     slot.pendingSeek = null;
     slot.counted = false;
     slot.playedAt = 0;
@@ -517,7 +545,7 @@ export function createMultiview(options) {
     node.append(video, cover, loader, retry);
     options.root.appendChild(node);
     const slot = { node, video, playback, cover, retry, id: "", scene: null, index: 0, generation: 0,
-      wantsPlay: defaultPlaying, fill: mountFrameFill(node, video), pendingSeek: null,
+      wantsPlay: defaultPlaying, fill: mountFrameFill(node, video), pendingSeek: null, midStreamRetried: false,
       offset: 0, resume: 0, url: "", phase: "loading", waitingAt: 0, counted: false, playedAt: 0, timer: 0, frame: 0 };
     retry.onclick = event => {
       event.stopPropagation();
@@ -586,6 +614,20 @@ export function createMultiview(options) {
     video.addEventListener("ended", () => { if (!recover()) navigate(1); });
     video.addEventListener("error", () => {
       if (!slot.scene || video.currentSrc !== slot.url) return;
+      const stream = slot.scene.sources[slot.index];
+      const code = video.error && video.error.code;
+      if (!stream?.offset && !slot.midStreamRetried && code !== 4 && (video.readyState >= 1 || video.currentTime > 0)) {
+        slot.midStreamRetried = true;
+        const generation = slot.generation;
+        const resumeAt = position(slot);
+        const failedUrl = slot.url;
+        Promise.resolve(options.bypassStream?.(failedUrl)).finally(() => {
+          if (generation === slot.generation && slot.scene && slot.url === failedUrl) {
+            source(slot, slot.index, resumeAt);
+          }
+        });
+        return;
+      }
       const next = slot.index + 1;
       if (next < slot.scene.sources.length) source(slot, next, video.currentTime + slot.offset || slot.resume);
       else fail(slot, "Retry video");
@@ -649,6 +691,7 @@ export function createMultiview(options) {
         seekers.push(mountSeek(options.primaryController, 0));
         slots.forEach((slot, index) => seekers.push(mountSeek({
           node: slot.node, video: slot.video, playback: slot.playback,
+          scene: () => slot.scene,
           position: () => position(slot),
           offset: () => slot.offset,
           duration: () => slotDuration(slot),

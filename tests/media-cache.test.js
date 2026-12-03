@@ -382,3 +382,159 @@ test("speculative store in one tab cannot evict another live tab's retained rang
   expect(hitA).not.toBeNull();
   expect(hitA.headers.get("X-Stash-TV-Cache")).toBe("hit");
 });
+
+test("bypass message aborts active streams and bypasses only that client's failed revision even after active syncs", async () => {
+  const total = 10 * 1024 ** 2;
+  const cachedLen = 1024 ** 2;
+  const prepared = {
+    url: urls[0], bytes: cachedLen, total, mime: "video/mp4", modified: "",
+    signature: "bypass-test", seconds: 0,
+    ranges: [{ start: 0, end: cachedLen - 1, data: new ArrayBuffer(cachedLen) }],
+  };
+  let aborts = 0;
+  const resolvers = [];
+  const worker = cacheWorker(
+    undefined,
+    async (url, options) => {
+      options.signal.addEventListener("abort", () => { aborts++; });
+      const [, start, end] = /^bytes=(\d+)-(\d+)$/.exec(options.headers.get("Range")).map(Number);
+      await new Promise(resolve => resolvers.push(resolve));
+      return new Response(new Uint8Array(end - start + 1), {
+        status: 206,
+        headers: { "Content-Range": "bytes " + start + "-" + end + "/" + total },
+      });
+    },
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1",
+  );
+  await worker.request({ type: "store", urls: [urls[0]], prepared }, "tab-a");
+  await worker.request({ type: "retain", urls: [urls[0]] }, "tab-b");
+  const resA = await worker.fetch({ method: "GET", destination: "video", url: urls[0], headers: new Headers({ Range: "bytes=0-" }) }, "tab-a");
+  const resB = await worker.fetch({ method: "GET", destination: "video", url: urls[0], headers: new Headers({ Range: "bytes=0-" }) }, "tab-b");
+  const readerA = resA.body.getReader();
+  const readerB = resB.body.getReader();
+  await readerA.read();
+  await readerB.read();
+  const pendingA = readerA.read().catch(() => "aborted");
+  const pendingB = readerB.read();
+  await new Promise(r => setTimeout(r, 15));
+  await worker.request({ type: "bypass", url: urls[0] }, "tab-a");
+  expect(await pendingA).toBe("aborted");
+  expect(aborts).toBe(1);
+  // Even after `active` syncs urlMap back from indexMap, Tab A must bypass the failed revision while Tab B still hits cache.
+  worker.notify({ type: "active", urls: [urls[0]] }, "tab-a");
+  await new Promise(r => setTimeout(r, 10));
+  expect(await worker.fetch({ method: "GET", destination: "video", url: urls[0], headers: new Headers({ Range: "bytes=0-" }) }, "tab-a")).toBeNull();
+  const hitB = await worker.fetch({ method: "GET", destination: "video", url: urls[0], headers: new Headers({ Range: "bytes=0-" }) }, "tab-b");
+  expect(hitB).not.toBeNull();
+  expect(hitB.headers.get("X-Stash-TV-Cache")).toBe("hit");
+  while (resolvers.length) resolvers.shift()();
+  const chunkB = await pendingB;
+  expect(chunkB.done).toBe(false);
+  expect(chunkB.value.byteLength).toBeGreaterThan(0);
+  await readerB.cancel();
+});
+
+test("mid-body upstream continuation failure records a per-client bypass that survives active syncs", async () => {
+  const total = 8 * 1024 ** 2;
+  const cachedLen = 1024 ** 2;
+  const prepared = {
+    url: urls[0], bytes: cachedLen, total, mime: "video/mp4", modified: "",
+    signature: "mid-body-evict", seconds: 0,
+    ranges: [{ start: 0, end: cachedLen - 1, data: new ArrayBuffer(cachedLen) }],
+  };
+  const worker = cacheWorker(
+    undefined,
+    async () => new Response(null, { status: 500 }),
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1",
+  );
+  await worker.request({ type: "store", urls, prepared }, "tab-a");
+  const res = await worker.fetch({ method: "GET", destination: "video", url: urls[0], headers: new Headers({ Range: "bytes=0-" }) }, "tab-a");
+  const reader = res.body.getReader();
+  await reader.read(); // cached prefix succeeds
+  await expect(reader.read()).rejects.toThrow();
+  // Simulate extra-view reload sending `active` before re-fetching the failed URL.
+  worker.notify({ type: "active", urls: [urls[0]] }, "tab-a");
+  await new Promise(r => setTimeout(r, 10));
+  const retry = await worker.fetch({ method: "GET", destination: "video", url: urls[0], headers: new Headers({ Range: "bytes=0-" }) }, "tab-a");
+  expect(retry).toBeNull();
+});
+
+test("speculative 1-chunk read-ahead pipelining starts chunk 2 before chunk 1 finishes and stays byte-accurate", async () => {
+  const total = 10 * 1024 ** 2 + 123;
+  const cachedLen = 1024 ** 2;
+  const full = new Uint8Array(total);
+  for (let i = 0; i < total; i++) full[i] = (i * 31) & 0xff;
+  const prepared = {
+    url: urls[0], bytes: cachedLen, total, mime: "video/mp4", modified: "",
+    signature: "pipeline-test", seconds: 0,
+    ranges: [{ start: 0, end: cachedLen - 1, data: full.slice(0, cachedLen).buffer }],
+  };
+  const seenRanges = [];
+  let releaseChunk1Tail;
+  let chunk2Started;
+  const chunk2Promise = new Promise(resolve => { chunk2Started = resolve; });
+  const worker = cacheWorker(
+    undefined,
+    async (url, options) => {
+      const range = options.headers.get("Range");
+      seenRanges.push(range);
+      if (range === "bytes=5242880-9437183") chunk2Started();
+      const [, start, end] = /^bytes=(\d+)-(\d+)$/.exec(range).map(Number);
+      let cursor = start;
+      let held = false;
+      const body = new ReadableStream({
+        async pull(controller) {
+          if (cursor > end) { controller.close(); return; }
+          // Hold the first 4 MiB chunk open right after delivering >50% so we prove chunk 2 prefetches concurrently.
+          if (start === cachedLen && !held && cursor - start >= 2.5 * 1024 * 1024) {
+            held = true;
+            await new Promise(resolve => { releaseChunk1Tail = resolve; });
+          }
+          const nextEnd = Math.min(end, cursor + 256 * 1024 - 1);
+          controller.enqueue(full.slice(cursor, nextEnd + 1));
+          cursor = nextEnd + 1;
+        },
+      });
+      return new Response(body, {
+        status: 206,
+        headers: { "Content-Range": "bytes " + start + "-" + end + "/" + total },
+      });
+    },
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1",
+  );
+  await worker.request({ type: "store", urls, prepared });
+  const res = await worker.fetch({ method: "GET", destination: "video", url: urls[0], headers: new Headers({ Range: "bytes=0-" }) });
+  const reader = res.body.getReader();
+  const parts = [];
+  let bytesRead = 0;
+  while (bytesRead < cachedLen + 2.5 * 1024 * 1024) {
+    const step = await reader.read();
+    expect(step.done).toBe(false);
+    parts.push(step.value);
+    bytesRead += step.value.byteLength;
+  }
+  // Chunk 2 MUST have started before chunk 1 tail is released!
+  await Promise.race([
+    chunk2Promise,
+    new Promise((_, reject) => setTimeout(() => reject(new Error("Chunk 2 did not prefetch before chunk 1 completed")), 500)),
+  ]);
+  expect(seenRanges).toContain("bytes=5242880-9437183");
+  releaseChunk1Tail();
+  while (true) {
+    const step = await reader.read();
+    if (step.done) break;
+    parts.push(step.value);
+    bytesRead += step.value.byteLength;
+  }
+  expect(bytesRead).toBe(total);
+  const actual = new Uint8Array(total);
+  let offset = 0;
+  for (const part of parts) { actual.set(part, offset); offset += part.byteLength; }
+  const digest = async data => Buffer.from(await crypto.subtle.digest("SHA-256", data)).toString("hex");
+  expect(await digest(actual)).toBe(await digest(full));
+  expect(seenRanges).toEqual([
+    "bytes=1048576-5242879",
+    "bytes=5242880-9437183",
+    "bytes=9437184-10485882",
+  ]);
+});

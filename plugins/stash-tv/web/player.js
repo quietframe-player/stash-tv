@@ -61,12 +61,46 @@ export function previewCues(text, base, origin) {
   return cues.sort((a, b) => a.start - b.start);
 }
 
+const disjointCues = new WeakMap();
+
+function isDisjointCueTable(cues) {
+  let cached = disjointCues.get(cues);
+  if (cached !== undefined) return cached;
+  cached = true;
+  for (let i = 1; i < cues.length; i++) {
+    if (cues[i].start < cues[i - 1].end) {
+      cached = false;
+      break;
+    }
+  }
+  disjointCues.set(cues, cached);
+  return cached;
+}
+
 export function previewAt(cues, seconds) {
-  return (
-    cues.find(
-      (cue, index) => seconds >= cue.start && (seconds < cue.end || index === cues.length - 1),
-    ) || null
-  );
+  if (!cues || !cues.length || !Number.isFinite(seconds) || seconds < cues[0].start) return null;
+  if (!isDisjointCueTable(cues)) {
+    return (
+      cues.find(
+        (cue, index) => seconds >= cue.start && (seconds < cue.end || index === cues.length - 1),
+      ) || null
+    );
+  }
+  let lo = 0;
+  let hi = cues.length - 1;
+  let idx = -1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (cues[mid].start <= seconds) {
+      idx = mid;
+      lo = mid + 1;
+    } else {
+      hi = mid - 1;
+    }
+  }
+  if (idx < 0) return null;
+  const cue = cues[idx];
+  return seconds < cue.end || idx === cues.length - 1 ? cue : null;
 }
 
 export function seekPosition(clientX, left, width, duration) {
@@ -286,6 +320,25 @@ async function boot() {
   const player = byId("player");
   const video = byId("video");
   const controls = player.querySelector("footer.chrome");
+  const seekEl = byId("seek");
+  const elapsedEl = byId("elapsed");
+  const seekMarkersEl = byId("seek-markers");
+  const seekPreviewEl = byId("seek-preview");
+  const previewFrameEl = byId("preview-frame");
+  const previewImageEl = byId("preview-image");
+  const previewExactEl = byId("preview-exact");
+  const previewTimeEl = byId("preview-time");
+  const previewMarkerEl = byId("preview-marker");
+  const previewPrecisionEl = byId("preview-precision");
+  const toggleEl = byId("toggle");
+  const surfaceEl = byId("surface");
+  const viewsEl = byId("views");
+  const swipeOutgoingEl = byId("swipe-outgoing");
+  const swipeIncomingEl = byId("swipe-incoming");
+  const morePanelEl = byId("more-panel");
+  const moreQualityWrapEl = byId("more-quality-wrap");
+  const moreQualityEl = byId("more-quality");
+  const actionFeedbackEl = byId("action-feedback");
   const playback = attachPlayback(video);
   const params = new URLSearchParams(location.search);
   const embedded = window.self !== window.top;
@@ -293,10 +346,14 @@ async function boot() {
   const baseURL = new URL(basePath, location.origin);
   const debug = params.get("debug") === "1";
   const cache = new Map();
+  const speculativeControllers = new Map();
   const stills = new Map();
   const positions = new Map();
+  const previewCache = new Map();
+  const previewInFlight = new Map();
   let buffer = null;
   let bufferSetup = null;
+  let bufferUnavailable = false;
   let bufferPlan = 0;
   let planDirty = true;
   let preparationAllowed = null;
@@ -324,17 +381,23 @@ async function boot() {
     prevAxis: null,
     dragValue: 0,
     precision: 1,
+    lastBoxWidth: "",
+    lastFrameHeight: "",
+    lastImageWidth: "",
+    lastImageSrc: "",
   };
   const state = {
     queue: null,
     uniqueCount: 0,
     scene: null,
     markers: [],
+    markerRanges: [],
     sources: [],
     sourceIndex: 0,
     sourceURL: "",
     offset: 0,
     resume: 0,
+    midStreamRetried: false,
     generation: 0,
     phase: "loading",
     buffering: true,
@@ -441,15 +504,19 @@ async function boot() {
     pillState.timer = 0;
     byId("gesture-feedback").hidden = true;
   }
-  function showActionOsd(kind) {
-    const el = byId("action-feedback");
+  function showActionOsd(kind, duration = 550) {
     clearTimeout(osdState.timer);
-    el.dataset.kind = kind;
-    el.hidden = false;
+    actionFeedbackEl.dataset.kind = kind;
+    actionFeedbackEl.hidden = false;
     osdState.timer = setTimeout(function () {
       osdState.timer = 0;
-      el.hidden = true;
-    }, 550);
+      actionFeedbackEl.hidden = true;
+    }, duration);
+  }
+  function hideActionOsd() {
+    clearTimeout(osdState.timer);
+    osdState.timer = 0;
+    actionFeedbackEl.hidden = true;
   }
   function showKeySeekHud(delta) {
     const side = delta > 0 ? 1 : -1;
@@ -565,7 +632,7 @@ async function boot() {
     byId("toggle").title = label;
     byId("surface").setAttribute("aria-label", label + " video");
     const blocked = ["deleting", "delete-unknown", "empty"].includes(value);
-    ["surface", "toggle", "seek", "source"].forEach(function (id) {
+    ["surface", "toggle", "seek", "source", "more-quality"].forEach(function (id) {
       byId(id).disabled = blocked;
     });
     syncQueueControls();
@@ -839,7 +906,7 @@ async function boot() {
 
   function updateBuffered() {
     let buffered = 0;
-    const max = Number(byId("seek").max) || 1;
+    const max = Number(seekEl.max) || 1;
     if (state.layout === 1 && video.readyState >= 1) {
       const now = Math.max(0, Number(video.currentTime) || 0);
       const ranges = video.buffered;
@@ -853,55 +920,53 @@ async function boot() {
   }
 
   function paintSeek() {
-    const seek = byId("seek");
-    const max = Number(seek.max) || 1;
-    const seconds = Number(seek.value);
+    const max = Number(seekEl.max) || 1;
+    const seconds = Number(seekEl.value);
     const percent = Math.max(0, Math.min(100, (seconds / max) * 100));
     const progress = percent + "%";
     if (state.lastProgress !== progress) {
       state.lastProgress = progress;
-      seek.style.setProperty("--progress", progress);
+      seekEl.style.setProperty("--progress", progress);
     }
     const buffered = Math.max(percent, state.bufferedPercent) + "%";
     if (state.lastBuffered !== buffered) {
       state.lastBuffered = buffered;
-      seek.style.setProperty("--buffered", buffered);
+      seekEl.style.setProperty("--buffered", buffered);
     }
     const hover = (state.hoverPercent !== null ? Math.max(percent, state.hoverPercent) : percent) + "%";
     if (state.lastHover !== hover) {
       state.lastHover = hover;
-      seek.style.setProperty("--hover", hover);
+      seekEl.style.setProperty("--hover", hover);
     }
     const valueText = state.layout > 1
       ? Math.round(percent) + "%"
       : timeLabel(seconds) + " / " + timeLabel(max);
     if (state.lastSeekText !== valueText) {
       state.lastSeekText = valueText;
-      seek.setAttribute("aria-valuetext", valueText);
+      seekEl.setAttribute("aria-valuetext", valueText);
     }
   }
 
   function positionMarkers() {
-    const range = byId("seek");
-    const layer = byId("seek-markers");
-    layer.style.top = range.offsetTop + range.clientHeight / 2 - 24 + "px";
-    layer.style.bottom = "auto";
-    layer.style.left = range.offsetLeft + 6 + "px";
-    layer.style.width = Math.max(0, range.clientWidth - 12) + "px";
+    seekMarkersEl.style.top = seekEl.offsetTop + seekEl.clientHeight / 2 - 24 + "px";
+    seekMarkersEl.style.bottom = "auto";
+    seekMarkersEl.style.left = seekEl.offsetLeft + 6 + "px";
+    seekMarkersEl.style.width = Math.max(0, seekEl.clientWidth - 12) + "px";
   }
 
   function renderMarkers() {
-    const layer = byId("seek-markers");
-    layer.textContent = "";
-    layer.hidden = state.layout > 1 || !state.markers.length;
-    const duration = Number(byId("seek").max);
+    seekMarkersEl.textContent = "";
+    state.markerRanges = [];
+    seekMarkersEl.hidden = state.layout > 1 || !state.markers.length;
+    const duration = Number(seekEl.max);
     state.markers.forEach(function (marker) {
       if (marker.end !== null) {
         const segment = document.createElement("span");
         segment.className = "marker-range";
         segment.style.left = marker.start / duration * 100 + "%";
         segment.style.width = (marker.end - marker.start) / duration * 100 + "%";
-        layer.appendChild(segment);
+        seekMarkersEl.appendChild(segment);
+        state.markerRanges.push({ el: segment, start: marker.start, end: marker.end });
       }
       const button = document.createElement("button");
       button.type = "button";
@@ -912,21 +977,20 @@ async function boot() {
       button.onpointerenter = button.onfocus = function () { showPreview(marker.start); };
       button.onpointerleave = button.onblur = function () { hidePreview(); };
       button.onclick = function () { seek(marker.start); };
-      layer.appendChild(button);
+      seekMarkersEl.appendChild(button);
     });
     positionMarkers();
   }
 
   function timelineLabel(seconds) {
-    return state.layout > 1 ? Math.round(100 * seconds / (Number(byId("seek").max) || 1)) + "%" : timeLabel(seconds);
+    return state.layout > 1 ? Math.round(100 * seconds / (Number(seekEl.max) || 1)) + "%" : timeLabel(seconds);
   }
 
   function updateTimeline() {
-    const seek = byId("seek");
-    const seconds = state.seekTarget ?? (scrub.pointerId === null ? currentTime() : Number(seek.value));
+    const seconds = state.seekTarget ?? (scrub.pointerId === null ? currentTime() : Number(seekEl.value));
     const label = timelineLabel(seconds);
-    if (byId("elapsed").textContent !== label) byId("elapsed").textContent = label;
-    if (scrub.pointerId === null) seek.value = String(seconds);
+    if (elapsedEl.textContent !== label) elapsedEl.textContent = label;
+    if (scrub.pointerId === null) seekEl.value = String(seconds);
     paintSeek();
   }
 
@@ -967,13 +1031,16 @@ async function boot() {
     scrub.exactTime = null;
     scrub.geom = null;
     scrub.precision = 1;
+    for (const range of state.markerRanges) {
+      if (range.el.dataset.active === "true") range.el.dataset.active = "false";
+    }
     if (state.hoverPercent !== null) {
       state.hoverPercent = null;
       paintSeek();
     }
-    byId("preview-precision").hidden = true;
-    byId("preview-exact").hidden = true;
-    byId("seek-preview").hidden = true;
+    previewPrecisionEl.hidden = true;
+    previewExactEl.hidden = true;
+    seekPreviewEl.hidden = true;
     showControls();
   }
 
@@ -983,13 +1050,16 @@ async function boot() {
     state.seekTarget = null;
     state.seekDelta = 0;
     if (scrub.controller) scrub.controller.abort();
-    if (scrub.image) scrub.image.src = "";
     cancelAnimationFrame(scrub.frame);
     scrub.frame = 0;
     finishScrub(false, false);
     scrub.cues = [];
     scrub.image = null;
     scrub.status = "idle";
+    scrub.lastBoxWidth = "";
+    scrub.lastFrameHeight = "";
+    scrub.lastImageWidth = "";
+    scrub.lastImageSrc = "";
     hidePreview();
   }
 
@@ -1003,58 +1073,125 @@ async function boot() {
       Math.abs(currentTime() - scrub.time) > 0.05
     )
       return;
-    const canvas = byId("preview-exact");
-    canvas.width = 560;
-    canvas.height = Math.round((560 * video.videoHeight) / video.videoWidth);
-    canvas.getContext("2d").drawImage(video, 0, 0, canvas.width, canvas.height);
+    previewExactEl.width = 560;
+    previewExactEl.height = Math.round((560 * video.videoHeight) / video.videoWidth);
+    previewExactEl.getContext("2d").drawImage(video, 0, 0, previewExactEl.width, previewExactEl.height);
     scrub.exactTime = scrub.time;
     renderPreview();
   }
 
+  function loadScenePreview(scene, signal) {
+    if (!scene?.paths?.vtt || signal?.aborted) return Promise.resolve(null);
+    let url;
+    try {
+      url = new URL(scene.paths.vtt, location.origin);
+      if (url.origin !== location.origin) return Promise.resolve(null);
+    } catch { return Promise.resolve(null); }
+    const href = url.href;
+    if (previewCache.has(href)) {
+      const cached = previewCache.get(href);
+      previewCache.delete(href);
+      previewCache.set(href, cached);
+      return Promise.resolve(cached);
+    }
+    let job = previewInFlight.get(href);
+    if (!job) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 10000);
+      let activeImage = null;
+      const cancelTransfer = () => {
+        controller.abort();
+        if (activeImage) { activeImage.src = ""; activeImage = null; }
+      };
+      const promise = (async () => {
+        try {
+          const response = await fetch(href, {
+            signal: controller.signal,
+            credentials: "same-origin",
+          });
+          if (!response.ok) return null;
+          const cues = previewCues(await response.text(), href, location.origin);
+          if (!cues.length || controller.signal.aborted) return null;
+          const image = new Image();
+          image.decoding = "async";
+          activeImage = image;
+          await new Promise((resolve, reject) => {
+            const onAbort = () => { image.src = ""; reject(new Error("Aborted")); };
+            image.onload = resolve;
+            image.onerror = reject;
+            if (controller.signal.aborted) onAbort();
+            else controller.signal.addEventListener("abort", onAbort, { once: true });
+            image.src = cues[0].url;
+          });
+          activeImage = null;
+          if (controller.signal.aborted) return null;
+          if (typeof image.decode === "function") {
+            try { await image.decode(); } catch {}
+          }
+          if (controller.signal.aborted) return null;
+          const valid = cues.filter(
+            (cue) =>
+              cue.url === cues[0].url &&
+              cue.x + cue.width <= image.naturalWidth &&
+              cue.y + cue.height <= image.naturalHeight,
+          );
+          if (!valid.length) return null;
+          const entry = { cues: valid, image };
+          previewCache.set(href, entry);
+          while (previewCache.size > 8) previewCache.delete(previewCache.keys().next().value);
+          return entry;
+        } catch {
+          return null;
+        } finally {
+          clearTimeout(timer);
+          activeImage = null;
+          previewInFlight.delete(href);
+        }
+      })();
+      job = { promise, waiters: 0, cancel: cancelTransfer };
+      previewInFlight.set(href, job);
+    }
+    job.waiters++;
+    if (!signal) {
+      return job.promise.finally(() => { job.waiters = Math.max(0, job.waiters - 1); });
+    }
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = (value) => {
+        if (settled) return;
+        settled = true;
+        signal.removeEventListener("abort", onCallerAbort);
+        job.waiters = Math.max(0, job.waiters - 1);
+        resolve(value);
+      };
+      const onCallerAbort = () => {
+        if (settled) return;
+        settled = true;
+        job.waiters = Math.max(0, job.waiters - 1);
+        if (job.waiters === 0) job.cancel();
+        resolve(null);
+      };
+      signal.addEventListener("abort", onCallerAbort, { once: true });
+      job.promise.then(done);
+    });
+  }
+
   async function loadPreview() {
+    if (!state.scene) return;
     scrub.status = "loading";
     const generation = state.generation;
     const controller = new AbortController();
     scrub.controller = controller;
-    const timer = setTimeout(() => controller.abort(), 10000);
-    try {
-      if (!state.scene.paths.vtt) throw new Error("No preview");
-      const url = new URL(state.scene.paths.vtt, location.origin);
-      if (url.origin !== location.origin) throw new Error("External preview");
-      const response = await fetch(url.href, {
-        signal: controller.signal,
-        credentials: "same-origin",
-      });
-      if (!response.ok) throw new Error("No preview");
-      const cues = previewCues(await response.text(), url.href, location.origin);
-      if (generation !== state.generation) return;
-      if (!cues.length) throw new Error("No preview frames");
-      const image = new Image();
-      image.decoding = "async";
-      scrub.image = image;
-      await new Promise((resolve, reject) => {
-        image.onload = resolve;
-        image.onerror = reject;
-        controller.signal.addEventListener("abort", reject, { once: true });
-        image.src = cues[0].url;
-      });
-      if (generation !== state.generation) return;
-      scrub.cues = cues.filter(
-        (cue) =>
-          cue.url === cues[0].url &&
-          cue.x + cue.width <= image.naturalWidth &&
-          cue.y + cue.height <= image.naturalHeight,
-      );
-      scrub.status = scrub.cues.length ? "ready" : "missing";
-      renderPreview();
-    } catch {
-      if (generation === state.generation) {
-        scrub.status = "missing";
-        renderPreview();
-      }
-    } finally {
-      clearTimeout(timer);
+    const entry = await loadScenePreview(state.scene, controller.signal);
+    if (generation !== state.generation) return;
+    if (entry) {
+      scrub.image = entry.image;
+      scrub.cues = entry.cues;
+      scrub.status = "ready";
+    } else {
+      scrub.status = "missing";
     }
+    renderPreview();
   }
 
   function warmPreview() {
@@ -1068,9 +1205,8 @@ async function boot() {
 
   function measureScrub() {
     if (scrub.geom) return scrub.geom;
-    const range = byId("seek");
-    const timeline = range.parentElement;
-    const rangeRect = range.getBoundingClientRect();
+    const timeline = seekEl.parentElement;
+    const rangeRect = seekEl.getBoundingClientRect();
     const timelineRect = timeline.getBoundingClientRect();
     const rotated = isSoftwareRotated();
     const spaceAbove = rotated
@@ -1084,8 +1220,8 @@ async function boot() {
       height: rangeRect.height,
       centerX: rangeRect.left + rangeRect.width / 2,
       centerY: rangeRect.top + rangeRect.height / 2,
-      rangeOffsetLeft: range.offsetLeft,
-      rangeWidth: range.clientWidth,
+      rangeOffsetLeft: seekEl.offsetLeft,
+      rangeWidth: seekEl.clientWidth,
       timelineWidth: timeline.clientWidth,
       playerWidth: player.clientWidth,
       playerHeight: player.clientHeight,
@@ -1105,16 +1241,17 @@ async function boot() {
         updateScrub(pointerPos, scrub.pointerId !== null, pointerPerp);
       }
       scrub.frame = 0;
-      const box = byId("seek-preview");
-      if (scrub.time === null) { box.hidden = true; return; }
+      if (scrub.time === null) { seekPreviewEl.hidden = true; return; }
+      for (const range of state.markerRanges) {
+        const next = scrub.time >= range.start && scrub.time < range.end ? "true" : "false";
+        if (range.el.dataset.active !== next) range.el.dataset.active = next;
+      }
       const cue = previewAt(scrub.cues, scrub.time);
       const exact = scrub.exactTime === scrub.time;
       const labels = markerLabelsAt(state.markers, scrub.time);
       const hasFrame = exact || (scrub.status === "ready" && !!cue);
-      const canvas = byId("preview-exact");
-      const frameWidth = exact ? canvas.width : hasFrame ? cue.width : 280;
-      const frameHeight = exact ? canvas.height : hasFrame ? cue.height : 158;
-      const range = byId("seek");
+      const frameWidth = exact ? previewExactEl.width : hasFrame ? cue.width : 280;
+      const frameHeight = exact ? previewExactEl.height : hasFrame ? cue.height : 158;
       const geom = measureScrub();
       const timelineWidth = geom.timelineWidth;
       const desiredWidth = hasFrame || labels.length
@@ -1131,37 +1268,49 @@ async function boot() {
       );
       const scale = width / frameWidth;
       const center =
-        geom.rangeOffsetLeft + 6 + ((geom.rangeWidth - 12) * scrub.time) / Number(range.max);
-      const label = byId("preview-marker");
+        geom.rangeOffsetLeft + 6 + ((geom.rangeWidth - 12) * scrub.time) / Number(seekEl.max);
       const markerText = labels.join(" · ");
-      if (label.textContent !== markerText) label.textContent = markerText;
-      label.hidden = !labels.length;
-      const precision = byId("preview-precision");
+      if (previewMarkerEl.textContent !== markerText) previewMarkerEl.textContent = markerText;
+      previewMarkerEl.hidden = !labels.length;
       if (scrub.pointerId !== null && scrub.precision < 1) {
         const pText = scrub.precision + "×";
-        if (precision.textContent !== pText) precision.textContent = pText;
-        precision.hidden = false;
-      } else precision.hidden = true;
-      byId("preview-frame").hidden = !hasFrame;
-      box.dataset.frame = String(hasFrame);
-      box.dataset.approximate = String(hasFrame && !exact);
-      box.style.width = width + "px";
-      box.style.transform =
+        if (previewPrecisionEl.textContent !== pText) previewPrecisionEl.textContent = pText;
+        previewPrecisionEl.hidden = false;
+      } else previewPrecisionEl.hidden = true;
+      previewFrameEl.hidden = !hasFrame;
+      seekPreviewEl.dataset.frame = String(hasFrame);
+      seekPreviewEl.dataset.approximate = String(hasFrame && !exact);
+      const boxWidth = width + "px";
+      if (scrub.lastBoxWidth !== boxWidth) {
+        scrub.lastBoxWidth = boxWidth;
+        seekPreviewEl.style.width = boxWidth;
+      }
+      seekPreviewEl.style.transform =
         "translate3d(" +
         Math.max(0, Math.min(center - width / 2, timelineWidth - width)) +
         "px,0,0)";
-      byId("preview-frame").style.height = frameHeight * scale + "px";
-      const image = byId("preview-image");
-      image.hidden = exact;
-      canvas.hidden = !exact;
+      const frameHeightPx = frameHeight * scale + "px";
+      if (scrub.lastFrameHeight !== frameHeightPx) {
+        scrub.lastFrameHeight = frameHeightPx;
+        previewFrameEl.style.height = frameHeightPx;
+      }
+      previewImageEl.hidden = exact;
+      previewExactEl.hidden = !exact;
       if (hasFrame && !exact) {
-        if (image.src !== cue.url) image.src = cue.url;
-        image.style.width = scrub.image.naturalWidth * scale + "px";
-        image.style.transform = "translate3d(" + -cue.x * scale + "px," + -cue.y * scale + "px,0)";
+        if (scrub.lastImageSrc !== cue.url) {
+          scrub.lastImageSrc = cue.url;
+          previewImageEl.src = cue.url;
+        }
+        const imageWidthPx = scrub.image.naturalWidth * scale + "px";
+        if (scrub.lastImageWidth !== imageWidthPx) {
+          scrub.lastImageWidth = imageWidthPx;
+          previewImageEl.style.width = imageWidthPx;
+        }
+        previewImageEl.style.transform = "translate3d(" + -cue.x * scale + "px," + -cue.y * scale + "px,0)";
       }
       const timeText = timeLabel(scrub.time);
-      if (byId("preview-time").textContent !== timeText) byId("preview-time").textContent = timeText;
-      box.hidden = false;
+      if (previewTimeEl.textContent !== timeText) previewTimeEl.textContent = timeText;
+      seekPreviewEl.hidden = false;
     });
   }
 
@@ -1180,25 +1329,35 @@ async function boot() {
     renderPreview();
   }
 
+  const sceneFields =
+    "id resume_time paths{stream vtt screenshot} sceneStreams{url mime_type label} files{id size duration format mod_time} scene_markers{id title seconds end_seconds primary_tag{name}}";
   const settingsFields = 'configuration{ui plugins(include:["stash-tv"])}';
 
-  function getScene(id, withSettings = false) {
-    if (cache.has(id)) return cache.get(id);
+  function getScene(id, withSettings = false, { speculative = false } = {}) {
+    if (cache.has(id)) {
+      if (!speculative) speculativeControllers.delete(id);
+      return cache.get(id);
+    }
+    const controller = speculative ? new AbortController() : null;
+    if (controller) speculativeControllers.set(id, controller);
     const query =
-      "query TVScene($id:ID!){findScene(id:$id){id resume_time paths{stream vtt screenshot} sceneStreams{url mime_type label} files{id size duration format mod_time} scene_markers{id title seconds end_seconds primary_tag{name}}}" +
+      "query TVScene($id:ID!){findScene(id:$id){" + sceneFields + "}" +
       (withSettings ? settingsFields : "") + "}";
-    const promise = api(query, { id: id })
+    const promise = api(query, { id: id }, false, 15000, controller?.signal)
       .then(async function (data) {
         if (!data.findScene) throw new Error("This scene is no longer in Stash. Choose Next.");
         return {
           ...data.findScene,
-          sources: await playbackSources(data.findScene),
+          sources: await playbackSources(data.findScene, controller?.signal),
           ...(withSettings ? { settings: data.configuration } : {}),
         };
       })
       .catch(function (error) {
-        cache.delete(id);
+        if (cache.get(id) === promise) cache.delete(id);
         throw error;
+      })
+      .finally(function () {
+        if (controller && speculativeControllers.get(id) === controller) speculativeControllers.delete(id);
       });
     cache.set(id, promise);
     while (cache.size > 4 * state.layout) cache.delete(cache.keys().next().value);
@@ -1228,7 +1387,7 @@ async function boot() {
     return { ...source, url: url.href };
   }
 
-  async function playbackSources(scene) {
+  async function playbackSources(scene, externalSignal) {
     const sources = streamChoices(scene, location.origin, basePath).filter(function (source, index) {
       return index === 0 || !source.mime || !!video.canPlayType(source.mime);
     }).map(source => versionOriginal(scene, source));
@@ -1248,6 +1407,11 @@ async function boot() {
     if (path.endsWith(".mkv")) return ordered.length ? ordered : sources;
     if (original.offset || !path.endsWith("/stream")) return sources;
     const controller = new AbortController();
+    const onExternalAbort = () => controller.abort();
+    if (externalSignal) {
+      if (externalSignal.aborted) controller.abort();
+      else externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+    }
     const timer = setTimeout(() => controller.abort(), 1000);
     try {
       const response = await fetch(original.url, { headers: { Range: "bytes=0-15" },
@@ -1260,8 +1424,13 @@ async function boot() {
       const header = new Uint8Array(await response.arrayBuffer());
       if (header[0] !== 0x1a || header[1] !== 0x45 || header[2] !== 0xdf || header[3] !== 0xa3) return sources;
       return ordered.length ? ordered : sources;
-    } catch { return sources; }
-    finally { clearTimeout(timer); }
+    } catch (error) {
+      if (externalSignal?.aborted) throw error;
+      return sources;
+    } finally {
+      clearTimeout(timer);
+      externalSignal?.removeEventListener("abort", onExternalAbort);
+    }
   }
 
   function storeStill(id, seconds, promise) {
@@ -1298,7 +1467,14 @@ async function boot() {
       if (status.entries !== undefined) player.dataset.cacheEntries = String(status.entries);
       player.dispatchEvent(new CustomEvent("stash-tv-buffer", { detail: status }));
       if (debug) console.info("Stash TV buffer", status);
-    })).then(value => { buffer = value; return value; }).catch(() => null);
+    })).then(value => {
+      buffer = value;
+      if (!value) bufferUnavailable = true;
+      return value;
+    }).catch(() => {
+      bufferUnavailable = true;
+      return null;
+    });
     return bufferSetup;
   }
 
@@ -1309,7 +1485,7 @@ async function boot() {
   }
 
   function activeVideos() {
-    return state.layout === 1 ? [video] : [...byId("views").querySelectorAll("video")];
+    return state.layout === 1 ? [video] : [...viewsEl.querySelectorAll("video")];
   }
 
   function syncActiveStreams() {
@@ -1324,6 +1500,11 @@ async function boot() {
     ++bufferPlan;
     planDirty = true;
     preparationAllowed = null;
+    for (const [id, controller] of speculativeControllers) {
+      cache.delete(id);
+      controller.abort();
+    }
+    speculativeControllers.clear();
     buffer?.pause(true);
   }
 
@@ -1357,6 +1538,7 @@ async function boot() {
   }
 
   async function warmNeighbours() {
+    if (bufferUnavailable || !navigator.serviceWorker || !globalThis.Worker || !globalThis.caches) return;
     if (!canWarmNeighbours()) return;
     const plan = ++bufferPlan;
     const generation = state.generation;
@@ -1386,7 +1568,7 @@ async function boot() {
         return;
       }
       try {
-        const scene = await getScene(neighbour.id);
+        const scene = await getScene(neighbour.id, false, { speculative: true });
         if (generation !== state.generation || plan !== bufferPlan || !canWarmNeighbours()) {
           planDirty = true;
           return;
@@ -1482,6 +1664,7 @@ async function boot() {
     player.dataset.frameDecoded = "false";
     state.sourceURL = sourceAt(source, seconds);
     byId("source").value = String(index);
+    moreQualityEl.value = String(index);
     byId("status").textContent = source.label;
     phase("loading", "Loading video...");
     playback.pause();
@@ -1492,8 +1675,27 @@ async function boot() {
     armSourceTimer();
   }
 
+  function syncQualitySelects() {
+    const sourceSelect = byId("source");
+    sourceSelect.textContent = "";
+    moreQualityEl.textContent = "";
+    state.sources.forEach(function (source, index) {
+      for (const select of [sourceSelect, moreQualityEl]) {
+        const option = document.createElement("option");
+        option.value = String(index);
+        option.textContent = source.label;
+        select.appendChild(option);
+      }
+    });
+    moreQualityWrapEl.hidden = embedded || state.layout > 1 || state.sources.length <= 1;
+  }
+
   async function loadScene(transition, id = state.queue?.ids[state.queue.index]) {
+    // Promote any in-flight speculative metadata fetch for the destination before
+    // entering loading/pauseNeighbours so Next adopts it without issuing a duplicate request.
+    if (id !== undefined) speculativeControllers.delete(id);
     cancelTouch();
+    hideActionOsd();
     if (!transition) resetSwipe();
     let capturedGridCover = false;
     if (state.layout > 1 && video.readyState >= 2 && video.videoWidth && !video.seeking) {
@@ -1511,6 +1713,7 @@ async function boot() {
     }
     const generation = ++state.generation;
     state.pendingSeek = null;
+    state.midStreamRetried = false;
     state.bufferedPercent = 0;
     if (readyFrame) video.cancelVideoFrameCallback(readyFrame);
     readyFrame = 0;
@@ -1521,6 +1724,7 @@ async function boot() {
     state.scene = null;
     state.markers = [];
     renderMarkers();
+    moreQualityWrapEl.hidden = true;
     state.sourceURL = "";
     state.counted = false;
     state.reported = false;
@@ -1550,16 +1754,10 @@ async function boot() {
       state.scene = scene;
       state.sources = scene.sources;
       if (!state.sources.length) throw new Error("No playable stream is available. Choose Next.");
-      byId("source").textContent = "";
-      state.sources.forEach(function (source, index) {
-        const option = document.createElement("option");
-        option.value = String(index);
-        option.textContent = source.label;
-        byId("source").appendChild(option);
-      });
+      syncQualitySelects();
       const file = scene.files[0] || {};
       byId("duration").textContent = state.layout > 1 ? "100%" : timeLabel(file.duration);
-      byId("seek").max = String(file.duration || 1);
+      seekEl.max = String(file.duration || 1);
       state.markers = sceneMarkers(scene.scene_markers, Number(file.duration));
       renderMarkers();
       setSource(0, checkpoint(scene));
@@ -1620,17 +1818,27 @@ async function boot() {
         }
       } else {
         const firstPage = api(
-          "query TVFirst($filter:FindFilterType!){findScenes(filter:$filter){scenes{id}}" + settingsFields + "}",
+          "query TVFirst($filter:FindFilterType!){findScenes(filter:$filter){scenes{" + sceneFields + "}}" + settingsFields + "}",
           { filter: { sort: "random_" + state.seed, direction: "DESC", per_page: 1 } },
         ).then(data => ({ firstPage: data }), () => ({ firstPage: null }));
         const startup = await Promise.race([firstPage, queue.then(result => ({ result }), () => firstPage)]);
         if (load !== queueLoad) return;
         result = startup.result;
-        const firstId = startup.firstPage?.findScenes?.scenes?.[0]?.id;
+        const firstScene = startup.firstPage?.findScenes?.scenes?.[0];
+        const firstId = firstScene?.id;
         if (startup.firstPage?.configuration && firstId && /^[1-9][0-9]*$/.test(String(firstId))) {
           applySettings(startup.firstPage.configuration);
           started = true;
           startedId = String(firstId);
+          if (firstScene.paths?.stream) {
+            const hydrated = playbackSources(firstScene)
+              .then(sources => ({ ...firstScene, sources }))
+              .catch(error => {
+                if (cache.get(startedId) === hydrated) cache.delete(startedId);
+                throw error;
+              });
+            cache.set(startedId, hydrated);
+          }
           await loadScene(undefined, startedId);
         }
       }
@@ -1691,8 +1899,13 @@ async function boot() {
       showControls();
       return;
     }
-    if (state.layout > 1 && multiview) { multiview.toggleAll(); showControls(); return; }
-    if (byId("toggle").disabled) return;
+    if (state.layout > 1 && multiview) {
+      const nextPlaying = multiview.toggleAll();
+      showActionOsd(nextPlaying ? "play" : "pause", 360);
+      showControls();
+      return;
+    }
+    if (toggleEl.disabled) return;
     if (state.phase === "error") {
       state.wantsPlay = true;
       if (state.queue) loadScene();
@@ -1700,18 +1913,20 @@ async function boot() {
       else loadQueue(params.get("scene"));
     } else if (video.paused && !(state.phase === "loading" && state.wantsPlay)) {
       play();
+      showActionOsd("play", 360);
     } else {
       state.wantsPlay = false;
       clearSourceTimer();
       multiview?.setPlaying(false);
       playback.pause();
+      showActionOsd("pause", 360);
       if (state.phase === "loading") {
         presentFrame();
         if (video.readyState >= 2 && !video.seeking && !state.resume) phase("ready");
         else {
-          byId("toggle").setAttribute("aria-label", "Play");
-          byId("toggle").title = "Play";
-          byId("surface").setAttribute("aria-label", "Play video");
+          toggleEl.setAttribute("aria-label", "Play");
+          toggleEl.title = "Play";
+          surfaceEl.setAttribute("aria-label", "Play video");
         }
       }
     }
@@ -1739,7 +1954,8 @@ async function boot() {
     for (const store of [cache, stills]) while (store.size > 4 * count) store.delete(store.keys().next().value);
     if (count === 1) clearGridCover();
     byId("seek-videos").hidden = count === 1;
-    byId("seek").setAttribute("aria-label", count > 1 ? "Seek all videos" : "Seek");
+    moreQualityWrapEl.hidden = embedded || count > 1 || state.sources.length <= 1;
+    seekEl.setAttribute("aria-label", count > 1 ? "Seek all videos" : "Seek");
     byId("duration").textContent = count > 1 ? "100%" : timeLabel(Number(state.scene?.files[0]?.duration) || 0);
     syncQueueControls();
     renderMarkers();
@@ -1764,10 +1980,11 @@ async function boot() {
       multiviewSetup = import(url.href).then(module => {
         multiview = module.createMultiview({
           attachPlayback,
-          root: byId("views"),
+          root: viewsEl,
           rotated: isSoftwareRotated,
           primaryController: {
             node: byId("primary-view"), video, playback,
+            scene: () => state.scene,
             position: currentTime,
             offset: () => state.offset,
             duration: effectiveDuration,
@@ -1787,6 +2004,9 @@ async function boot() {
           },
           changed: () => { syncActiveStreams(); setBuffering(state.buffering); },
           neighboursChanged: () => { planDirty = true; warmNeighbours(); },
+          bypassStream: (streamUrl) => buffer?.bypassUrl(streamUrl),
+          getPreview: scene => loadScenePreview(scene),
+          previewAt,
           ids: () => state.queue.ids,
           primary: () => state.queue.ids[state.queue.index],
           getScene, checkpoint, sourceAt, truncatedWebmFallback,
@@ -1843,15 +2063,17 @@ async function boot() {
   }
 
   function seek(seconds, preview, broadcast = true) {
+    hideActionOsd();
     clearTimeout(state.seekTimer);
     state.seekTarget = null;
     state.seekDelta = 0;
-    if (byId("seek").disabled || !state.scene || !state.sources.length) return null;
+    if (seekEl.disabled || !state.scene || !state.sources.length) return null;
     const source = state.sources[state.sourceIndex];
     const fileDuration = Number((state.scene.files[0] || {}).duration) || 0;
+    const broadcastFraction = fileDuration ? Math.max(0, Math.min(1, seconds / fileDuration)) : 0;
     const duration = effectiveDuration();
     const target = Math.max(0, Math.min(seconds, duration));
-    if (broadcast && state.layout > 1) multiview?.seekFraction(fileDuration ? target / fileDuration : 0);
+    if (broadcast && state.layout > 1) multiview?.seekFraction(broadcastFraction);
     const relative = target - state.offset;
     const buffered = [video.buffered, video.seekable].every(function (ranges) {
       for (let i = 0; i < ranges.length; i++)
@@ -1882,15 +2104,15 @@ async function boot() {
       showPreview(target);
       scrub.hideTimer = setTimeout(hidePreview, 1500);
     } else hidePreview();
-    byId("seek").value = String(target);
-    byId("elapsed").textContent = timelineLabel(target);
+    seekEl.value = String(target);
+    elapsedEl.textContent = timelineLabel(target);
     paintSeek();
     showControls();
     return target;
   }
 
   function queueSeek(delta, preview, repeat = false) {
-    if (byId("seek").disabled || !state.scene) return;
+    if (seekEl.disabled || !state.scene) return;
     const duration = Number((state.scene.files[0] || {}).duration) || 0;
     const base = state.seekTarget !== null
       ? state.seekTarget
@@ -1906,12 +2128,13 @@ async function boot() {
     else hidePreview();
     scheduleTimeline();
     clearTimeout(state.seekTimer);
-    state.seekTimer = setTimeout(commit, 120);
+    state.seekTimer = setTimeout(commit, 100);
   }
 
   async function deleteScene(event) {
     if (byId("delete").disabled || event.detail > 1) return;
     cancelTouch();
+    hideActionOsd();
     resetSwipe();
     const id = state.scene.id;
     const queue = state.queue;
@@ -1922,6 +2145,7 @@ async function boot() {
     state.scene = null;
     state.markers = [];
     renderMarkers();
+    moreQualityWrapEl.hidden = true;
     state.sourceURL = "";
     state.counted = false;
     state.playedAt = 0;
@@ -2039,16 +2263,14 @@ async function boot() {
     swipe.generation++;
     delete player.dataset.swipePhase;
     video.style.transform = "";
-    byId("views").style.transform = "";
-    const frame = byId("swipe-outgoing");
-    frame.hidden = true;
-    frame.style.transform = "";
-    frame.style.opacity = "";
-    frame.width = frame.height = 0;
-    const incoming = byId("swipe-incoming");
-    incoming.hidden = true;
-    incoming.style.transform = "";
-    incoming.width = incoming.height = 0;
+    viewsEl.style.transform = "";
+    swipeOutgoingEl.hidden = true;
+    swipeOutgoingEl.style.transform = "";
+    swipeOutgoingEl.style.opacity = "";
+    swipeOutgoingEl.width = swipeOutgoingEl.height = 0;
+    swipeIncomingEl.hidden = true;
+    swipeIncomingEl.style.transform = "";
+    swipeIncomingEl.width = swipeIncomingEl.height = 0;
   }
 
   function returnSwipe() {
@@ -2056,14 +2278,15 @@ async function boot() {
     if (reducedMotion()) return resetSwipe();
     swipe.phase = "returning";
     player.dataset.swipePhase = "returning";
-    if (state.layout > 1) byId("views").style.transform = "translateY(0px)";
+    if (state.layout > 1) viewsEl.style.transform = "translate3d(0,0,0)";
     video.style.transform = "translateY(0px)";
-    byId("swipe-outgoing").style.transform = "translateY(" + swipe.backdropOffset + "px)";
-    byId("swipe-incoming").style.transform = "translateY(" + swipe.direction * swipe.height + "px)";
+    swipeOutgoingEl.style.transform = "translateY(" + swipe.backdropOffset + "px)";
+    swipeIncomingEl.style.transform = "translateY(" + swipe.direction * swipe.height + "px)";
     swipe.timer = setTimeout(function () { resetSwipe(); showControls(); }, 180);
   }
 
   function startSwipe() {
+    hideActionOsd();
     swipe.height = state.layout > 1 ? player.clientHeight : byId("primary-view").clientHeight;
     if (state.layout > 1) {
       resetSwipe();
@@ -2074,9 +2297,9 @@ async function boot() {
     clearTimeout(swipe.timer);
     cancelAnimationFrame(swipe.frame);
     swipe.frame = 0;
-    const frame = byId("swipe-outgoing");
+    const frame = swipeOutgoingEl;
     if (swipe.phase === "loading") {
-      const incoming = byId("swipe-incoming");
+      const incoming = swipeIncomingEl;
       if (incoming.width) drawStill(frame, incoming);
       else frame.width = frame.height = 0;
       frame.style.objectPosition = incoming.style.objectPosition;
@@ -2100,19 +2323,19 @@ async function boot() {
     if (swipe.phase !== "dragging") startSwipe();
     if (state.layout > 1) {
       swipe.offset = Math.max(-swipe.height, Math.min(swipe.height, offset));
-      if (!reducedMotion()) byId("views").style.transform = "translateY(" + swipe.offset + "px)";
+      if (!reducedMotion()) viewsEl.style.transform = "translate3d(0," + swipe.offset + "px,0)";
       return;
     }
     const direction = offset < 0 ? 1 : -1;
     const available = state.queue && advanceQueue(state.queue, direction);
     if (available) prepareIncoming(available.ids[available.index], direction);
-    else byId("swipe-incoming").hidden = true;
+    else swipeIncomingEl.hidden = true;
     const limit = swipe.height * 0.1;
     const drag = available ? offset : offset / (1 + Math.abs(offset) / limit);
     swipe.offset = Math.max(-swipe.height, Math.min(swipe.height, swipe.origin + drag));
     video.style.transform = "translateY(" + swipe.offset + "px)";
-    byId("swipe-outgoing").style.transform = "translateY(" + (swipe.offset + swipe.backdropOffset) + "px)";
-    byId("swipe-incoming").style.transform = "translateY(" + (swipe.offset + direction * swipe.height) + "px)";
+    swipeOutgoingEl.style.transform = "translateY(" + (swipe.offset + swipe.backdropOffset) + "px)";
+    swipeIncomingEl.style.transform = "translateY(" + (swipe.offset + direction * swipe.height) + "px)";
   }
 
   function prepareIncoming(id, direction) {
@@ -2214,6 +2437,7 @@ async function boot() {
   }
 
   function touchSeek(side, x, y) {
+    hideActionOsd();
     const now = performance.now();
     seekFeedback.seconds = seekFeedback.side === side && now < seekFeedback.until
       ? seekFeedback.seconds + 10 : 10;
@@ -2245,7 +2469,7 @@ async function boot() {
     }, 80);
     clearTimeout(seekFeedback.timer);
     seekFeedback.timer = setTimeout(clearSeekFeedback, 650);
-    queueSeek(side * 10, false);
+    queueSeek(side * 10, false, seekFeedback.seconds > 10);
   }
 
   function cancelTap() {
@@ -2258,18 +2482,45 @@ async function boot() {
     pan = Math.max(0, Math.min(1, position));
     const value = pan * 100 + "% 50%";
     video.style.objectPosition = value;
-    byId("swipe-incoming").style.objectPosition = value;
+    swipeIncomingEl.style.objectPosition = value;
   }
 
   function panVideo(dx, contact) {
+    hideActionOsd();
     positionVideo(contact.pan - dx / contact.overflow);
   }
 
-  const tileFeedback = document.createElement("span");
+  const tileFeedback = document.createElement("div");
   tileFeedback.className = "tile-seek-feedback";
   tileFeedback.hidden = true;
   tileFeedback.setAttribute("aria-hidden", "true");
+  const tileFeedbackCanvas = document.createElement("canvas");
+  tileFeedbackCanvas.width = 128;
+  tileFeedbackCanvas.height = 72;
+  tileFeedbackCanvas.hidden = true;
+  const tileFeedbackCtx = tileFeedbackCanvas.getContext("2d");
+  const tileFeedbackText = document.createElement("span");
+  tileFeedback.append(tileFeedbackCanvas, tileFeedbackText);
+  function drawTilePreview(preview, seconds) {
+    if (!preview?.cues?.length || !preview.image) {
+      tileFeedbackCanvas.hidden = true;
+      return;
+    }
+    const cue = previewAt(preview.cues, seconds);
+    if (!cue) {
+      tileFeedbackCanvas.hidden = true;
+      return;
+    }
+    tileFeedbackCtx.drawImage(preview.image, cue.x, cue.y, cue.width, cue.height, 0, 0, 128, 72);
+    tileFeedbackCanvas.hidden = false;
+  }
+  function hideTileFeedback() {
+    tileFeedback.hidden = true;
+    tileFeedbackCanvas.hidden = true;
+    tileFeedback.remove();
+  }
   function scrubTile(dx, dy, contact) {
+    hideActionOsd();
     const duration = contact.controller.duration();
     if (!duration) return;
     const width = Math.max(1, contact.width);
@@ -2288,9 +2539,10 @@ async function boot() {
     if (tileFeedback.parentElement !== contact.controller.node) contact.controller.node.appendChild(tileFeedback);
     const delta = Math.round(contact.target - contact.start);
     const sign = delta > 0 ? "+" : delta < 0 ? "-" : "";
-    tileFeedback.textContent = sign
+    tileFeedbackText.textContent = sign
       ? timeLabel(contact.target) + " (" + sign + timeLabel(Math.abs(delta)) + ")"
       : timeLabel(contact.target);
+    drawTilePreview(contact.preview, contact.target);
     tileFeedback.hidden = false;
   }
 
@@ -2306,7 +2558,7 @@ async function boot() {
       touch = null;
     }
     hidePill(true);
-    tileFeedback.hidden = true;
+    hideTileFeedback();
     clearSeekFeedback();
     cancelTap();
     returnSwipe();
@@ -2375,7 +2627,19 @@ async function boot() {
     }
     if (touch.phase === "swiping") { startSwipe(); moveSwipe(dy); }
     if (touch.phase === "panning") panVideo(dx, touch);
-    if (touch.phase === "scrubbing") scrubTile(dx, dy, touch);
+    if (touch.phase === "scrubbing") {
+      const contact = touch;
+      const scrubScene = contact.controller.scene?.();
+      if (scrubScene) {
+        loadScenePreview(scrubScene).then(function (data) {
+          if (touch === contact && touch.phase === "scrubbing" && data) {
+            contact.preview = data;
+            if (contact.target !== undefined) drawTilePreview(data, contact.target);
+          }
+        });
+      }
+      scrubTile(dx, dy, touch);
+    }
   }
   function onSurfacePointerUp(event) {
     if (!touch || touch.id !== event.pointerId) return;
@@ -2397,7 +2661,7 @@ async function boot() {
     const { dx, dy } = mapRotatedDelta(event.clientX - ended.x, event.clientY - ended.y, rotated);
     if (ended.phase === "scrubbing") {
       scrubTile(dx, dy, ended);
-      tileFeedback.hidden = true;
+      hideTileFeedback();
       if (ended.target !== undefined) ended.controller.seek(ended.target);
       scheduleTimeline();
       if (!isTouch) mouseSuppressClickUntil = performance.now() + 400;
@@ -2699,19 +2963,42 @@ async function boot() {
   byId("seek").onchange = function () {
     seek(Number(this.value));
   };
+  const speedButtons = [...morePanelEl.querySelectorAll(".more-speed button[data-speed]")];
+  function syncSpeedButtons() {
+    const rate = video.playbackRate;
+    for (const button of speedButtons) {
+      button.setAttribute("aria-pressed", String(Math.abs(Number(button.dataset.speed) - rate) < 0.05));
+    }
+  }
+  for (const button of speedButtons) {
+    button.onclick = function () {
+      const speed = Number(this.dataset.speed);
+      if (!Number.isFinite(speed)) return;
+      playback.setPlaybackRate(speed);
+      showPill(speed + "×");
+      syncSpeedButtons();
+    };
+  }
+  moreQualityEl.onchange = function () {
+    saveProgress();
+    setSource(Number(this.value), currentTime());
+    closeMore();
+    showControls();
+  };
   function closeMore() {
-    byId("more-panel").hidden = true;
+    morePanelEl.hidden = true;
     byId("more").setAttribute("aria-expanded", "false");
   }
   byId("more").onclick = function () {
-    const open = byId("more-panel").hidden;
+    const open = morePanelEl.hidden;
     closeVolume();
     closeGridSeek();
-    byId("more-panel").hidden = !open;
+    syncSpeedButtons();
+    morePanelEl.hidden = !open;
     byId("more").setAttribute("aria-expanded", String(open));
     showControls();
   };
-  byId("more-panel").addEventListener("click", function (event) {
+  morePanelEl.addEventListener("click", function (event) {
     if (event.target.closest("button")) { closeMore(); showControls(); }
   });
   document.addEventListener("pointerdown", function (event) {
@@ -2794,6 +3081,7 @@ async function boot() {
     showControls();
   };
   byId("zoom").onclick = function () {
+    hideActionOsd();
     if (state.layout === 2) {
       player.dataset.duoFit = player.dataset.duoFit === "contain" ? "cover" : "contain";
       syncZoom();
@@ -2847,7 +3135,10 @@ async function boot() {
     playback.setMuted(video.volume === 0);
   };
   video.addEventListener("volumechange", updateVolume);
-  video.addEventListener("ratechange", () => multiview?.setRate(video.playbackRate));
+  video.addEventListener("ratechange", function () {
+    multiview?.setRate(video.playbackRate);
+    syncSpeedButtons();
+  });
   matchMedia("(pointer: coarse)").addEventListener?.("change", function () {
     updateVolume();
     syncFullscreenButton();
@@ -2991,7 +3282,20 @@ async function boot() {
   });
   video.addEventListener("error", function () {
     if (!state.scene || video.currentSrc !== state.sourceURL) return;
+    const source = state.sources[state.sourceIndex];
     const code = video.error && video.error.code;
+    if (!source?.offset && !state.midStreamRetried && code !== 4 && (video.readyState >= 1 || video.currentTime > 0)) {
+      state.midStreamRetried = true;
+      const generation = state.generation;
+      const failedUrl = state.sourceURL;
+      const resumeAt = verifiedResume();
+      Promise.resolve(buffer?.bypassUrl(failedUrl)).finally(function () {
+        if (generation === state.generation && state.scene && state.sourceURL === failedUrl) {
+          setSource(state.sourceIndex, resumeAt);
+        }
+      });
+      return;
+    }
     if ((code === 3 || code === 4) && state.sourceIndex + 1 < state.sources.length) {
       const position = currentTime() || state.resume;
       byId("notice").textContent = "Original format unavailable. Trying a compatible stream.";

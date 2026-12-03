@@ -118,6 +118,15 @@ export async function createBuffer(onPrepared, onStatus) {
     keepActive(urls) {
       navigator.serviceWorker.controller?.postMessage({ type: "active", urls });
     },
+    bypassUrl(url) {
+      if (!url || !navigator.serviceWorker.controller) return Promise.resolve();
+      return new Promise(resolve => {
+        const channel = new MessageChannel();
+        const timer = setTimeout(() => { channel.port1.close(); resolve(); }, 150);
+        channel.port1.onmessage = () => { clearTimeout(timer); channel.port1.close(); resolve(); };
+        navigator.serviceWorker.controller.postMessage({ type: "bypass", url }, [channel.port2]);
+      });
+    },
     pause(value) {
       paused = value;
       if (paused && active) worker.postMessage({ type: "cancel" });

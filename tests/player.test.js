@@ -354,3 +354,37 @@ test("YouTube-compatible playback shortcuts map without disturbing existing cont
   expect(remoteAction({ key: ".", shiftKey: true })).toBe("rate-up");
   expect(remoteAction({ key: "m", ctrlKey: true })).toBeNull();
 });
+
+test("binary-search previewAt handles empty lists, gaps, exact boundaries, and large cue tables", () => {
+  expect(previewAt([], 5)).toBeNull();
+  expect(previewAt(null, 5)).toBeNull();
+  const gapped = [
+    { start: 10, end: 20, x: 0 },
+    { start: 30, end: 40, x: 1 },
+    { start: 50, end: 60, x: 2 },
+  ];
+  expect(previewAt(gapped, 9.999)).toBeNull();
+  expect(previewAt(gapped, 10)).toBe(gapped[0]);
+  expect(previewAt(gapped, 19.999)).toBe(gapped[0]);
+  expect(previewAt(gapped, 20)).toBeNull();
+  expect(previewAt(gapped, 25)).toBeNull();
+  expect(previewAt(gapped, 30)).toBe(gapped[1]);
+  expect(previewAt(gapped, 45)).toBeNull();
+  expect(previewAt(gapped, 50)).toBe(gapped[2]);
+  expect(previewAt(gapped, 120)).toBe(gapped[2]);
+  expect(previewAt(gapped, Number.NaN)).toBeNull();
+  const large = Array.from({ length: 1000 }, (_, i) => ({ start: i * 5, end: (i + 1) * 5, x: i }));
+  expect(previewAt(large, 0)).toBe(large[0]);
+  expect(previewAt(large, 2497.5)).toBe(large[499]);
+  expect(previewAt(large, 4999.9)).toBe(large[999]);
+  expect(previewAt(large, 9999)).toBe(large[999]);
+  const overlapping = [
+    { start: 0, end: 20, x: 0 },
+    { start: 5, end: 10, x: 1 },
+    { start: 30, end: 40, x: 2 },
+  ];
+  expect(previewAt(overlapping, 7)).toBe(overlapping[0]);
+  expect(previewAt(overlapping, 11)).toBe(overlapping[0]);
+  expect(previewAt(overlapping, 25)).toBeNull();
+  expect(previewAt(overlapping, 35)).toBe(overlapping[2]);
+});
