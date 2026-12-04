@@ -661,3 +661,38 @@ test("truncated upstream chunk does not trigger speculative read-ahead before su
   expect(caught?.message).toContain("Incomplete original stream");
   expect(seenRanges).toEqual(["bytes=1048576-5242879"]);
 });
+
+test("empty retain on scene deletion aborts active and prewarmed pumps and evicts cached ranges", async () => {
+  const total = 16 * 1024 ** 2;
+  const cachedLen = 4 * 1024 ** 2;
+  const signals = [];
+  const worker = cacheWorker(
+    undefined,
+    async (url, options) => {
+      signals.push(options.signal);
+      return await new Promise((resolve, reject) => {
+        options.signal.addEventListener("abort", () => reject(new Error("Stream aborted")), { once: true });
+      });
+    },
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 26_0 like Mac OS X) AppleWebKit/605.1.15 Mobile/15E148 Safari/604.1",
+  );
+  await worker.request({
+    type: "store", urls,
+    prepared: {
+      url: urls[0], bytes: cachedLen, total, mime: "video/mp4", modified: "",
+      signature: "delete-evict", seconds: 0,
+      ranges: [{ start: 0, end: cachedLen - 1, data: new ArrayBuffer(cachedLen) }],
+    },
+  });
+  const res = await worker.fetch({ method: "GET", destination: "video", url: urls[0], headers: new Headers({ Range: "bytes=0-" }) });
+  const reader = res.body.getReader();
+  await reader.read(); // chunk 1
+  await reader.read(); // chunk 2 -> starts prewarmed upstream pump
+  expect(signals.length).toBe(1);
+  expect(signals[0].aborted).toBe(false);
+  const stats = await worker.request({ type: "retain", urls: [], activeUrls: [] });
+  expect(signals[0].aborted).toBe(true);
+  expect(stats.count).toBe(0);
+  expect(await worker.fetch({ method: "GET", destination: "video", url: urls[0], headers: new Headers({ Range: "bytes=0-1" }) })).toBeNull();
+  await reader.cancel().catch(() => {});
+});

@@ -100,7 +100,7 @@ export async function createBuffer(onPrepared, onStatus) {
       if (active && !wanted.has(identity(active.item))) worker.postMessage({ type: "cancel" });
       const seq = ++retainToken;
       retaining = true;
-      request({
+      return request({
         type: "retain",
         urls: items.map(item => item.url),
         activeUrls: items.filter(item => item.current).map(item => item.url),

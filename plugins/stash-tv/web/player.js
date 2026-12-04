@@ -2169,6 +2169,7 @@ async function boot() {
     cancelTouch();
     hideActionOsd();
     resetSwipe();
+    pauseNeighbours();
     const id = state.scene.id;
     const queue = state.queue;
     ++state.generation;
@@ -2193,11 +2194,12 @@ async function boot() {
     syncActiveStreams();
     cache.delete(id);
     stills.delete(id);
-    buffer?.update([]);
+    const evicted = buffer?.update([]);
     let submitted = false;
     try {
       drainSaves();
       await activity;
+      if (evicted) await Promise.race([evicted, new Promise(resolve => setTimeout(resolve, 500))]);
       const config = await api("query TVDeleteSettings{configuration{general{deleteTrashPath}}}");
       if (config.configuration.general.deleteTrashPath !== "")
         throw new Error(
